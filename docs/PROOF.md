@@ -96,3 +96,83 @@ Patient: Richard Chen (id=richard-chen-003, source=sample_fixture)
   [REFUSED ] I50.32 — Chronic diastolic (congestive) heart failure (reasons: negated_clinical_evidence)
   [REFUSED ] E66.01 — Morbid (severe) obesity due to excess calories (reasons: problem_list_only_without_active_meat)
 ```
+
+### D. Offline Automated Test Suite (`pytest -m "not live"`)
+
+Command: `.venv/Scripts/pytest.exe --no-header -W ignore::DeprecationWarning -v` (`pyproject.toml` sets `addopts = '-m "not live"'`)
+Date: `2026-12-28` | Commit: `e77153d` (code at `ci` `8ee9457`)
+
+```text
+============================= test session starts =============================
+collecting ... collected 69 items / 2 deselected / 67 selected
+
+tests/test_fhir_integration.py::TestOfflineFHIRBundlePipeline::test_fetch_decodes_base64_note_and_runs_v28_reviewer PASSED [  1%]
+tests/test_fhir_integration.py::TestOfflineFHIRBundlePipeline::test_fetch_returns_none_for_unknown_fhir_patient PASSED [  2%]
+tests/test_fhir_integration.py::TestOfflineFHIRBundlePipeline::test_cohort_discovery_over_fhir_bundle_without_llm_patch PASSED [  4%]
+tests/test_hcc_auditor.py::TestOfficialCMSV28DataIntegrity::test_cms_v28_json_passes_integrity_verification PASSED [  5%]
+tests/test_hcc_auditor.py::TestOfficialCMSV28DataIntegrity::test_all_diabetes_v28_categories_carry_0_166_cna_weight PASSED [  7%]
+tests/test_hcc_auditor.py::TestOfficialCMSV28DataIntegrity::test_dropped_v24_codes_do_not_map_to_v28_payment_hccs PASSED [  8%]
+tests/test_hcc_auditor.py::TestOfficialCMSV28DataIntegrity::test_conditional_age_and_sex_edits_without_eval PASSED [ 10%]
+tests/test_hcc_auditor.py::TestV28HierarchiesAndMarginalRAF::test_diabetes_specificity_upgrade_yields_exact_zero_raf_delta PASSED [ 11%]
+tests/test_hcc_auditor.py::TestV28HierarchiesAndMarginalRAF::test_ckd_hierarchy_subtracts_replaced_stage_3_weight PASSED [ 13%]
+tests/test_hcc_auditor.py::TestV28HierarchiesAndMarginalRAF::test_uncoded_ckd_stage_4_on_diabetic_patient_adds_full_0_514_weight PASSED [ 14%]
+tests/test_hcc_auditor.py::TestV28HierarchiesAndMarginalRAF::test_lower_severity_candidate_trumped_by_existing_higher_hcc_yields_zero_delta PASSED [ 16%]
+tests/test_hcc_auditor.py::TestV28HierarchiesAndMarginalRAF::test_multi_cc_icd10_and_cc223_heart_assist_recode PASSED [ 17%]
+tests/test_hcc_auditor.py::TestAuditEngineAndDeliverablesNoRevenueForecasts::test_tamara_fixture_audit_yields_zero_raf_delta PASSED [ 19%]
+tests/test_hcc_auditor.py::TestAuditEngineAndDeliverablesNoRevenueForecasts::test_maria_fixture_audit_yields_0_514_raf_delta PASSED [ 20%]
+tests/test_hcc_auditor.py::TestAuditEngineAndDeliverablesNoRevenueForecasts::test_no_dollar_or_revenue_forecasts_in_audit_or_5ts_output PASSED [ 22%]
+tests/test_hcc_auditor.py::TestAuditEngineAndDeliverablesNoRevenueForecasts::test_empty_patient_handled_cleanly PASSED [ 23%]
+tests/test_mcp_server.py::TestHealthAndCORS::test_health_endpoint_returns_200 PASSED [ 25%]
+tests/test_mcp_server.py::TestHealthAndCORS::test_cors_forbids_wildcard_and_disables_wildcard_credentials PASSED [ 26%]
+tests/test_mcp_server.py::TestUnknownPatientNeverSwaps::test_rest_unknown_patient_returns_404 PASSED [ 28%]
+tests/test_mcp_server.py::TestUnknownPatientNeverSwaps::test_former_hardcoded_uuid_alias_is_removed_and_returns_404 PASSED [ 29%]
+tests/test_mcp_server.py::TestUnknownPatientNeverSwaps::test_mcp_single_patient_never_falls_back_to_tamara_on_404 PASSED [ 31%]
+tests/test_mcp_server.py::TestUnknownPatientNeverSwaps::test_cohort_tool_labels_sample_fixtures_and_records_missing_ids PASSED [ 32%]
+tests/test_mcp_server.py::TestSSRFAllowlistAndTokenNonForwarding::test_ssrf_validator_rejects_disallowed_urls[http://hapi.fhir.org/baseR4] PASSED [ 34%]
+tests/test_mcp_server.py::TestSSRFAllowlistAndTokenNonForwarding::test_ssrf_validator_rejects_disallowed_urls[https://evil.example.com/fhir] PASSED [ 35%]
+tests/test_mcp_server.py::TestSSRFAllowlistAndTokenNonForwarding::test_ssrf_validator_rejects_disallowed_urls[https://localhost/fhir] PASSED [ 37%]
+tests/test_mcp_server.py::TestSSRFAllowlistAndTokenNonForwarding::test_ssrf_validator_rejects_disallowed_urls[https://127.0.0.1/fhir] PASSED [ 38%]
+tests/test_mcp_server.py::TestSSRFAllowlistAndTokenNonForwarding::test_ssrf_validator_rejects_disallowed_urls[https://10.0.0.5/fhir] PASSED [ 40%]
+tests/test_mcp_server.py::TestSSRFAllowlistAndTokenNonForwarding::test_ssrf_validator_rejects_disallowed_urls[https://172.16.4.2/fhir] PASSED [ 41%]
+tests/test_mcp_server.py::TestSSRFAllowlistAndTokenNonForwarding::test_ssrf_validator_rejects_disallowed_urls[https://192.168.1.10/fhir] PASSED [ 43%]
+tests/test_mcp_server.py::TestSSRFAllowlistAndTokenNonForwarding::test_ssrf_validator_rejects_disallowed_urls[https://169.254.169.254/latest/meta-data] PASSED [ 44%]
+tests/test_mcp_server.py::TestSSRFAllowlistAndTokenNonForwarding::test_ssrf_validator_rejects_disallowed_urls[https://[::1]/fhir] PASSED [ 46%]
+tests/test_mcp_server.py::TestSSRFAllowlistAndTokenNonForwarding::test_ssrf_validator_rejects_disallowed_urls[https://[::ffff:169.254.169.254]/latest] PASSED [ 47%]
+tests/test_mcp_server.py::TestSSRFAllowlistAndTokenNonForwarding::test_ssrf_validator_rejects_disallowed_urls[https://user:secret@hapi.fhir.org/baseR4] PASSED [ 49%]
+tests/test_mcp_server.py::TestSSRFAllowlistAndTokenNonForwarding::test_ssrf_validator_rejects_disallowed_urls[file:///etc/passwd] PASSED [ 50%]
+tests/test_mcp_server.py::TestSSRFAllowlistAndTokenNonForwarding::test_ssrf_validator_allows_default_hapi_over_https PASSED [ 52%]
+tests/test_mcp_server.py::TestSSRFAllowlistAndTokenNonForwarding::test_middleware_rejects_disallowed_x_fhir_server_url_with_400 PASSED [ 53%]
+tests/test_mcp_server.py::TestSSRFAllowlistAndTokenNonForwarding::test_bearer_token_never_forwarded_to_hapi_fhir PASSED [ 55%]
+tests/test_mcp_server.py::TestSSRFAllowlistAndTokenNonForwarding::test_bearer_token_forwarded_only_to_explicit_authenticated_allowlisted_host PASSED [ 56%]
+tests/test_mcp_server.py::TestSSRFAllowlistAndTokenNonForwarding::test_document_reference_attachment_url_blocks_cross_host_ssrf PASSED [ 58%]
+tests/test_mcp_server.py::TestRESTAuditResultsV28::test_rest_tamara_audit_returns_v28_0_166_and_zero_delta PASSED [ 59%]
+tests/test_mcp_server.py::TestSSETransportAndDNSRebindingProtection::test_mcp_dns_rebinding_protection_is_enabled PASSED [ 61%]
+tests/test_mcp_server.py::TestSSETransportAndDNSRebindingProtection::test_sse_rejects_forged_host_header PASSED [ 62%]
+tests/test_mcp_server.py::TestSSETransportAndDNSRebindingProtection::test_sse_accepts_localhost_and_emits_endpoint_event PASSED [ 64%]
+tests/test_mcp_server.py::TestSSETransportAndDNSRebindingProtection::test_jsonrpc_tools_list_via_sse PASSED [ 65%]
+tests/test_reviewer.py::TestStage1FHIREvidenceExtractor::test_decodes_base64_document_reference_and_ignores_inactive_conditions PASSED [ 67%]
+tests/test_reviewer.py::TestStage2DeterministicEvidenceGate::test_negated_phrases_are_refused PASSED [ 68%]
+tests/test_reviewer.py::TestStage2DeterministicEvidenceGate::test_historical_resolved_condition_is_refused PASSED [ 70%]
+tests/test_reviewer.py::TestStage2DeterministicEvidenceGate::test_problem_list_only_without_active_meat_is_refused PASSED [ 71%]
+tests/test_reviewer.py::TestStage2DeterministicEvidenceGate::test_non_v28_code_is_refused_even_with_treatment PASSED [ 73%]
+tests/test_reviewer.py::TestStage2DeterministicEvidenceGate::test_unverified_caller_quote_is_refused PASSED [ 74%]
+tests/test_reviewer.py::TestStage2DeterministicEvidenceGate::test_richard_fixture_refuses_both_negated_and_problem_list_items PASSED [ 76%]
+tests/test_reviewer.py::TestStage3AIComplianceVetoInvariant::test_default_offline_mode_marks_ai_review_not_run PASSED [ 77%]
+tests/test_reviewer.py::TestStage3AIComplianceVetoInvariant::test_ai_reviewer_can_veto_deterministic_eligible_candidate PASSED [ 79%]
+tests/test_reviewer.py::TestStage3AIComplianceVetoInvariant::test_ai_approve_cannot_override_failed_deterministic_gate PASSED [ 80%]
+tests/test_seed_db.py::TestPatientSeed::test_three_sample_fixture_patients_seeded PASSED [ 82%]
+tests/test_seed_db.py::TestPatientSeed::test_tamara_is_medicare_advantage_sample_fixture PASSED [ 83%]
+tests/test_seed_db.py::TestPatientSeed::test_tamara_is_aged_65_plus_cna_segment PASSED [ 85%]
+tests/test_seed_db.py::TestPatientSeed::test_seed_is_idempotent PASSED   [ 86%]
+tests/test_seed_db.py::TestConditionSeed::test_tamara_e11_9_maps_to_official_v28_hcc_38_at_0_166 PASSED [ 88%]
+tests/test_seed_db.py::TestConditionSeed::test_e11_40_is_not_on_tamara_coded_problem_list PASSED [ 89%]
+tests/test_seed_db.py::TestConditionSeed::test_all_seeded_conditions_are_valid_fhir_r4 PASSED [ 91%]
+tests/test_seed_db.py::TestClinicalNoteSeed::test_tamara_note_contains_neuropathy_and_gabapentin_evidence PASSED [ 92%]
+tests/test_seed_db.py::TestClinicalNoteSeed::test_all_seeded_notes_are_valid_fhir_r4_document_references PASSED [ 94%]
+tests/test_wait_utils.py::TestWaitUtilsBaseline::test_wait_for_url_ready_success PASSED [ 95%]
+tests/test_wait_utils.py::TestWaitUtilsBaseline::test_wait_for_url_ready_timeout PASSED [ 97%]
+tests/test_wait_utils.py::TestWaitUtilsBaseline::test_async_wait_for_condition_success PASSED [ 98%]
+tests/test_wait_utils.py::TestWaitUtilsBaseline::test_async_wait_for_condition_timeout PASSED [100%]
+
+====================== 67 passed, 2 deselected in 17.02s ======================
+```
