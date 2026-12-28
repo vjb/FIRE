@@ -13,6 +13,7 @@ FIRE is a FHIR R4 and official 2026 CMS-HCC V28 (`CNA`) coding-completeness audi
 - `src/cli.py` — offline CLI runner (`python -m src.cli --sample-fixtures`).
 - `scripts/build_cms_v28_tables.py` — reproducible builder and offline `--verify` checker for `src/data/cms_v28.json`.
 - `tests/` — offline `pytest` suite (`@pytest.mark.live` reserved for live `hapi.fhir.org` calls).
+- `.claude/skills/add-v28-rule/SKILL.md` — procedure for adding a diagnosis rule from the official V28 tables.
 
 ## Commands
 
@@ -32,4 +33,4 @@ pytest -m "not live" -v
 
 ## Making changes
 
-Add or update an offline regression test in `tests/` that fails without your change, verify `scripts/build_cms_v28_tables.py --verify`, and ensure `pytest -m "not live"` passes with zero network access.
+Add or update an offline regression test in `tests/` that fails without your change, follow [`.claude/skills/add-v28-rule/SKILL.md`](.claude/skills/add-v28-rule/SKILL.md) when adding a diagnosis rule, verify `scripts/build_cms_v28_tables.py --verify`, and ensure `pytest -m "not live"` passes with zero network access.
