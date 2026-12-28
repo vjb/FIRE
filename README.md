@@ -6,6 +6,8 @@ In Medicare Advantage, health plans report a patient's ongoing conditions so fun
 
 This is a research prototype for checking record accuracy, not for medical care or billing.
 
+<img src="docs/demo.svg" alt="Recording of the demo on three made-up patients. One diagnosis is made more specific with no change in score, one missing kidney diagnosis is found, and two unsupported ones are refused." width="780">
+
 ## Try it
 
 You need Python 3.11 or newer. There is nothing to install, and no API keys, accounts or internet connection are used.
