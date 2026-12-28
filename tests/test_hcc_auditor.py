@@ -1,328 +1,190 @@
 """
-tests/test_hcc_auditor.py — HCC Engine deterministic unit tests.
-
-The hcc_engine module performs pure FHIR data extraction + RAF computation.
-No LLM calls are made — Po's agent performs the CDI gap analysis using the
-structured clinical context this engine returns.
-
-Tests assert that audit_hcc_gaps():
-  1. Correctly computes current RAF from coded conditions (deterministic).
-  2. Returns all required output keys.
-  3. Returns clinical_notes_text for Po's agent to review.
-  4. Returns hcc_reference_v28 as context for Po's agent.
-  5. Always returns gaps=[] and gap_count=0 (gaps are found by Po, not the engine).
-  6. Handles patients with no notes or no conditions gracefully.
+Unit tests for official CMS-HCC V28 (2026 Midyear/Final, CNA) mappings,
+weights, disease hierarchies, marginal RAF deltas, and audit formatting.
 """
 from __future__ import annotations
 
-from datetime import date, timedelta
-
 import pytest
 
-from src.hcc_engine import audit_hcc_gaps, compute_raf, HCC_MAP
+from scripts.build_cms_v28_tables import (
+    CMS_ZIP_URL,
+    EXPECTED_INNER_SHA256,
+    EXPECTED_OUTER_SHA256,
+    verify_tables_file,
+)
+from src.fixtures import get_sample_fhir_bundles
+from src.hcc_engine import (
+    apply_v28_hierarchies,
+    audit_hcc_gaps,
+    compute_marginal_raf_delta,
+    compute_raf,
+    format_5ts,
+    get_hcc_info,
+    get_v28_metadata,
+    lookup_icd10_hccs,
+    resolve_v28_hierarchies,
+)
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Shared FHIR fixtures
-# ─────────────────────────────────────────────────────────────────────────────
+class TestOfficialCMSV28DataIntegrity:
+    def test_cms_v28_json_passes_integrity_verification(self):
+        data = verify_tables_file()
+        meta = get_v28_metadata()
+        assert meta["model"] == "CMS-HCC V28"
+        assert meta["payment_year"] == 2026
+        assert meta["segment"] == "CNA"
+        assert meta["cms_zip_url"] == CMS_ZIP_URL
+        assert meta["cms_zip_sha256"] == EXPECTED_OUTER_SHA256
+        assert meta["inner_package_sha256"] == EXPECTED_INNER_SHA256
+        assert len(data["hcc_weights"]) == 115
+        assert len(data["icd10_to_hccs"]) == 7982
 
-@pytest.fixture()
-def tamara_fhir_context() -> dict:
-    """Standard Tamara Williams FHIR context: one coded condition, one clinical note."""
-    return {
-        "patient": {
-            "resourceType": "Patient",
-            "id": "tamara-williams-001",
-            "name": [{"use": "official", "text": "Tamara Williams"}],
-            "birthDate": "1956-03-12",
-            "gender": "female",
-            "extension": [
-                {"url": "http://promptopinion.com/fhir/insurance-plan",
-                 "valueString": "Medicare Advantage"}
-            ],
-        },
-        "conditions": [
-            {
-                "resourceType": "Condition",
-                "id": "condition-1",
-                "clinicalStatus": {"coding": [{"code": "active"}]},
-                "code": {
-                    "coding": [{
-                        "system": "http://hl7.org/fhir/sid/icd-10-cm",
-                        "code": "E11.9",
-                        "display": "Type 2 diabetes mellitus without complications",
-                    }],
-                    "text": "Type 2 diabetes mellitus without complications",
-                },
-                "extension": [
-                    {"url": "http://promptopinion.com/fhir/hcc-code",     "valueInteger": 19},
-                    {"url": "http://promptopinion.com/fhir/raf-weight", "valueDecimal": 0.104},
-                ],
-            }
-        ],
-        "clinical_notes": [
-            {
-                "resourceType": "DocumentReference",
-                "id": "note-1",
-                "type": {"text": "Office Visit Note"},
-                "date": (date.today() - timedelta(days=14)).isoformat(),
-                "author": [{"display": "Dr. Nakamura"}],
-                "content": [{"attachment": {"contentType": "text/plain", "data": (
-                    "Patient is a 68-year-old female with known Type 2 diabetes presenting "
-                    "for routine follow-up. Patient complains of worsening numbness and a "
-                    "burning sensation in both feet over the last 3 months. Bilateral lower "
-                    "extremity involved. Symptoms consistent with peripheral neuropathy. "
-                    "Gabapentin 300mg TID prescribed for symptom management. "
-                    "Patient to follow up in 6 weeks."
-                )}}],
-            }
-        ],
-    }
+    def test_all_diabetes_v28_categories_carry_0_166_cna_weight(self):
+        """
+        Under CMS-HCC V28 (CNA), HCC 36, HCC 37, and HCC 38 all carry weight 0.166
+        (replacing V24's split where HCC 18 was 0.302 and HCC 19 was 0.104).
+        """
+        assert get_hcc_info(36)["cna_weight"] == 0.166
+        assert get_hcc_info(37)["cna_weight"] == 0.166
+        assert get_hcc_info(38)["cna_weight"] == 0.166
+
+    def test_dropped_v24_codes_do_not_map_to_v28_payment_hccs(self):
+        """
+        CMS V28 removed unspecified/mild major depression (F32.9, F33.0) and
+        non-billable N18.3, while essential hypertension (I10) remains non-HCC.
+        """
+        assert lookup_icd10_hccs("F32.9") == []
+        assert lookup_icd10_hccs("F33.0") == []
+        assert lookup_icd10_hccs("N18.3") == []
+        assert lookup_icd10_hccs("I10") == []
+        # Moderate/severe recurrent depression DOES map to V28 HCC 155 (0.299)
+        assert lookup_icd10_hccs("F33.1") == [155]
+        assert get_hcc_info(155)["cna_weight"] == 0.299
+
+    def test_conditional_age_and_sex_edits_without_eval(self):
+        """
+        Breast cancer C50.911 maps to HCC 22 (0.363) for age < 50 and HCC 23 (0.186) for age >= 50.
+        Hemophilia B (D67) maps to HCC 111 (4.639) for male and HCC 112 (0.450) for female.
+        Meconium ileus (E84.11) has MCE edit age = 0 -> HCC 277 at age 0, unmapped at age 68.
+        """
+        assert lookup_icd10_hccs("C50.911", age=45) == [22]
+        assert lookup_icd10_hccs("C50.911", age=68) == [23]
+        assert lookup_icd10_hccs("D67", age=68, sex="male") == [111]
+        assert lookup_icd10_hccs("D67", age=68, sex="female") == [112]
+        assert lookup_icd10_hccs("E84.11", age=0) == [277]
+        assert lookup_icd10_hccs("E84.11", age=68) == []
 
 
-@pytest.fixture()
-def empty_fhir_context() -> dict:
-    """Patient with no conditions and no clinical notes."""
-    return {
-        "patient": {
-            "resourceType": "Patient",
-            "id": "empty-patient-001",
-            "name": [{"text": "Empty Patient"}],
-        },
-        "conditions":     [],
-        "clinical_notes": [],
-    }
+class TestV28HierarchiesAndMarginalRAF:
+    def test_diabetes_specificity_upgrade_yields_exact_zero_raf_delta(self):
+        """
+        Flagship V28 test: upgrading uncomplicated diabetes E11.9 (HCC 38, 0.166)
+        to diabetic neuropathy E11.40 (HCC 37, 0.166) trumps HCC 38 and yields +0.000 RAF delta.
+        """
+        delta = compute_marginal_raf_delta(["E11.9"], "E11.40")
+        assert delta["baseline_active_hccs"] == [38]
+        assert delta["projected_active_hccs"] == [37]
+        assert delta["newly_trumped_hccs"] == {38: [37]}
+        assert delta["baseline_raf"] == 0.166
+        assert delta["projected_raf"] == 0.166
+        assert delta["raf_delta"] == 0.0
+
+    def test_ckd_hierarchy_subtracts_replaced_stage_3_weight(self):
+        """
+        Upgrading CKD Stage 3a (N18.31 -> HCC 329, 0.127) to CKD Stage 4
+        (N18.4 -> HCC 327, 0.514) must yield 0.514 - 0.127 = +0.387 (not +0.514).
+        """
+        delta = compute_marginal_raf_delta(["N18.31"], "N18.4")
+        assert delta["baseline_active_hccs"] == [329]
+        assert delta["projected_active_hccs"] == [327]
+        assert delta["newly_trumped_hccs"] == {329: [327]}
+        assert delta["baseline_raf"] == 0.127
+        assert delta["projected_raf"] == 0.514
+        assert delta["raf_delta"] == 0.387
+
+    def test_uncoded_ckd_stage_4_on_diabetic_patient_adds_full_0_514_weight(self):
+        """
+        Adding CKD Stage 4 (N18.4 -> HCC 327, 0.514) alongside E11.9 (HCC 38, 0.166)
+        has no hierarchy conflict and yields 0.166 + 0.514 = 0.680 (+0.514 delta).
+        """
+        delta = compute_marginal_raf_delta(["E11.9", "I10"], "N18.4")
+        assert delta["baseline_active_hccs"] == [38]
+        assert delta["projected_active_hccs"] == [38, 327]
+        assert delta["newly_trumped_hccs"] == {}
+        assert delta["baseline_raf"] == 0.166
+        assert delta["projected_raf"] == 0.680
+        assert delta["raf_delta"] == 0.514
+
+    def test_lower_severity_candidate_trumped_by_existing_higher_hcc_yields_zero_delta(self):
+        """
+        If a patient already has CKD Stage 5 (N18.5 -> HCC 326, 0.815), proposing
+        CKD Stage 4 (N18.4 -> HCC 327, 0.514) is trumped by HCC 326 -> +0.000 delta.
+        """
+        delta = compute_marginal_raf_delta(["N18.5"], "N18.4")
+        assert delta["projected_active_hccs"] == [326]
+        assert delta["candidate_trumped_by_existing"] == {327: [326]}
+        assert delta["raf_delta"] == 0.0
+
+    def test_multi_cc_icd10_and_cc223_heart_assist_recode(self):
+        """
+        B37.7 (Candidal sepsis) maps to both CC 2 (0.500) and CC 6 (0.381) = 0.881.
+        CC 223 alone is cleared unless one of {221, 222, 224, 225, 226} is present.
+        """
+        assert lookup_icd10_hccs("B37.7") == [2, 6]
+        assert compute_raf(["B37.7"]) == 0.881
+
+        alone_223 = resolve_v28_hierarchies([223])
+        assert alone_223["active_hccs"] == []
+        assert alone_223["recoded_out_hccs"] == [223]
+
+        with_hf = resolve_v28_hierarchies([223, 226])
+        # CC 226 satisfies the recode requirement, then HCC 223 trumps HCC 226 in hierarchy!
+        assert with_hf["active_hccs"] == [223]
 
 
-@pytest.fixture()
-def multi_condition_context() -> dict:
-    """Patient with multiple HCC-coded conditions."""
-    return {
-        "patient": {
-            "resourceType": "Patient",
-            "id": "multi-001",
-            "name": [{"text": "Multi Condition"}],
-        },
-        "conditions": [
-            {
-                "resourceType": "Condition",
-                "code": {"coding": [{"code": "E11.9", "display": "T2DM"}]},
-            },
-            {
-                "resourceType": "Condition",
-                "code": {"coding": [{"code": "I50.9", "display": "Heart failure"}]},
-            },
-            {
-                "resourceType": "Condition",
-                "code": {"coding": [{"code": "N18.3", "display": "CKD Stage 3"}]},
-            },
-        ],
-        "clinical_notes": [],
-    }
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# TestComputeRAF — pure deterministic unit tests
-# ─────────────────────────────────────────────────────────────────────────────
-
-class TestComputeRAF:
-    def test_single_hcc_code(self):
-        """E11.9 alone should yield RAF 0.104."""
-        assert abs(compute_raf(["E11.9"]) - 0.104) < 0.001
-
-    def test_multiple_hcc_codes(self):
-        """E11.9 + I50.9 should sum their RAFs."""
-        expected = 0.104 + 0.331
-        assert abs(compute_raf(["E11.9", "I50.9"]) - expected) < 0.001
-
-    def test_no_duplicate_hcc_codes(self):
-        """E11.9 (HCC 19) and E11.65 (HCC 18) are different HCCs — both counted."""
-        expected = 0.104 + 0.302
-        assert abs(compute_raf(["E11.9", "E11.65"]) - expected) < 0.001
-
-    def test_non_hcc_code_excluded(self):
-        """I10 (hypertension) has HCC 0 and must not add to RAF."""
-        assert compute_raf(["I10"]) == 0.0
-
-    def test_empty_code_list(self):
-        assert compute_raf([]) == 0.0
-
-    def test_unknown_code_ignored(self):
-        assert compute_raf(["Z99.99Z"]) == 0.0
-
-    def test_three_hcc_codes_sum_correctly(self):
-        """E11.9 + I50.9 + N18.3 should sum to 0.104 + 0.331 + 0.289 = 0.724."""
-        expected = 0.104 + 0.331 + 0.289
-        assert abs(compute_raf(["E11.9", "I50.9", "N18.3"]) - expected) < 0.001
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# TestAuditOutputStructure — required keys and types
-# ─────────────────────────────────────────────────────────────────────────────
-
-class TestAuditOutputStructure:
-    """The audit result must always have a predictable, complete shape."""
-
-    REQUIRED_KEYS = {
-        "patient_id", "patient_name",
-        "current_raf", "projected_raf", "raf_delta",
-        "existing_codes", "coded_conditions_detail",
-        "clinical_notes_text", "note_count",
-        "hcc_reference_v28",
-        "gaps", "gap_count",
-        "audit_summary",
-    }
-
-    def test_all_required_keys_present(self, tamara_fhir_context):
-        result = audit_hcc_gaps(tamara_fhir_context)
-        missing = self.REQUIRED_KEYS - result.keys()
-        assert not missing, f"audit_hcc_gaps() missing keys: {missing}"
-
-    def test_patient_name_is_tamara(self, tamara_fhir_context):
-        result = audit_hcc_gaps(tamara_fhir_context)
-        assert "Tamara" in result["patient_name"]
-
-    def test_patient_id_is_correct(self, tamara_fhir_context):
-        result = audit_hcc_gaps(tamara_fhir_context)
-        assert result["patient_id"] == "tamara-williams-001"
-
-    def test_existing_codes_is_list(self, tamara_fhir_context):
-        result = audit_hcc_gaps(tamara_fhir_context)
-        assert isinstance(result["existing_codes"], list)
-
-    def test_existing_codes_contains_e11_9(self, tamara_fhir_context):
-        result = audit_hcc_gaps(tamara_fhir_context)
-        assert "E11.9" in result["existing_codes"]
-
-    def test_gaps_is_always_empty_list(self, tamara_fhir_context):
-        """Gaps are populated by Po's agent — the engine always returns []."""
-        result = audit_hcc_gaps(tamara_fhir_context)
-        assert result["gaps"] == []
-        assert result["gap_count"] == 0
-
-    def test_audit_summary_is_non_empty_string(self, tamara_fhir_context):
-        result = audit_hcc_gaps(tamara_fhir_context)
-        assert isinstance(result["audit_summary"], str)
-        assert len(result["audit_summary"]) > 10
-
-    def test_raf_delta_is_zero_no_llm_analysis(self, tamara_fhir_context):
-        """Before Po's agent analysis, raf_delta is always 0.0."""
-        result = audit_hcc_gaps(tamara_fhir_context)
+class TestAuditEngineAndDeliverablesNoRevenueForecasts:
+    def test_tamara_fixture_audit_yields_zero_raf_delta(self):
+        tamara = get_sample_fhir_bundles()["tamara-williams-001"]
+        result = audit_hcc_gaps(tamara)
+        assert result["current_raf"] == 0.166
+        assert result["projected_raf"] == 0.166
         assert result["raf_delta"] == 0.0
+        assert result["gap_count"] == 1
+        assert result["gaps"][0]["suspected_icd10"] == "E11.40"
+        assert result["gaps"][0]["suspected_hcc"] == 37
+        assert result["gaps"][0]["raf_delta"] == 0.0
 
-    def test_projected_raf_equals_current_raf_before_analysis(self, tamara_fhir_context):
-        result = audit_hcc_gaps(tamara_fhir_context)
-        assert result["projected_raf"] == result["current_raf"]
+    def test_maria_fixture_audit_yields_0_514_raf_delta(self):
+        maria = get_sample_fhir_bundles()["maria-gonzalez-002"]
+        result = audit_hcc_gaps(maria)
+        assert result["current_raf"] == 0.166
+        assert result["projected_raf"] == 0.680
+        assert result["raf_delta"] == 0.514
+        assert result["gap_count"] == 1
+        assert result["gaps"][0]["suspected_icd10"] == "N18.4"
+        assert result["gaps"][0]["suspected_hcc"] == 327
 
+    def test_no_dollar_or_revenue_forecasts_in_audit_or_5ts_output(self):
+        maria = get_sample_fhir_bundles()["maria-gonzalez-002"]
+        result = audit_hcc_gaps(maria)
+        five_ts = format_5ts(result)
 
-# ─────────────────────────────────────────────────────────────────────────────
-# TestRAFComputation — deterministic RAF from FHIR conditions
-# ─────────────────────────────────────────────────────────────────────────────
+        assert "$" not in result["audit_summary"]
+        assert "revenue" not in result["audit_summary"].lower()
+        for key in ("table", "template", "talk"):
+            assert "$" not in five_ts[key]
+            assert "revenue" not in five_ts[key].lower()
+        assert "estimated_revenue_recovery" not in five_ts["task"]
 
-class TestRAFComputation:
-    def test_current_raf_is_0_104_for_e11_9_only(self, tamara_fhir_context):
-        """Tamara has only E11.9 coded — RAF must be 0.104."""
-        result = audit_hcc_gaps(tamara_fhir_context)
-        assert abs(result["current_raf"] - 0.104) < 0.001
-
-    def test_empty_patient_has_zero_raf(self, empty_fhir_context):
-        result = audit_hcc_gaps(empty_fhir_context)
+    def test_empty_patient_handled_cleanly(self):
+        empty = {
+            "patient": {"resourceType": "Patient", "id": "empty-1", "name": [{"text": "Empty"}]},
+            "conditions": [],
+            "clinical_notes": [],
+        }
+        result = audit_hcc_gaps(empty)
         assert result["current_raf"] == 0.0
-
-    def test_multi_condition_raf_is_summed(self, multi_condition_context):
-        """E11.9 + I50.9 + N18.3 → RAF 0.104 + 0.331 + 0.289 = 0.724."""
-        result = audit_hcc_gaps(multi_condition_context)
-        expected = 0.104 + 0.331 + 0.289
-        assert abs(result["current_raf"] - expected) < 0.001
-
-    def test_coded_conditions_detail_includes_hcc_info(self, tamara_fhir_context):
-        """coded_conditions_detail must have icd10, hcc_code, raf_weight."""
-        result = audit_hcc_gaps(tamara_fhir_context)
-        assert len(result["coded_conditions_detail"]) > 0
-        detail = result["coded_conditions_detail"][0]
-        assert "icd10"      in detail
-        assert "hcc_code"   in detail
-        assert "raf_weight" in detail
-        assert detail["icd10"] == "E11.9"
-        assert detail["hcc_code"] == 19
-        assert abs(detail["raf_weight"] - 0.104) < 0.001
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# TestClinicalNotesContext — Po's agent CDI data
-# ─────────────────────────────────────────────────────────────────────────────
-
-class TestClinicalNotesContext:
-    """
-    The engine must return rich clinical context so Po's agent can do CDI analysis.
-    These tests validate the data that Po's LLM will act on.
-    """
-
-    def test_clinical_notes_text_is_non_empty(self, tamara_fhir_context):
-        """clinical_notes_text must contain the note content."""
-        result = audit_hcc_gaps(tamara_fhir_context)
-        assert len(result["clinical_notes_text"]) > 50
-
-    def test_clinical_notes_text_contains_key_evidence(self, tamara_fhir_context):
-        """The burning feet evidence must be in clinical_notes_text for Po to analyze."""
-        result = audit_hcc_gaps(tamara_fhir_context)
-        notes = result["clinical_notes_text"].lower()
-        assert "burning" in notes or "neuropathy" in notes or "gabapentin" in notes, (
-            "Key neuropathy evidence missing from clinical_notes_text"
-        )
-
-    def test_clinical_notes_text_includes_author_and_date(self, tamara_fhir_context):
-        """Notes must be labelled with author/date for attribution."""
-        result = audit_hcc_gaps(tamara_fhir_context)
-        assert "Dr. Nakamura" in result["clinical_notes_text"]
-
-    def test_note_count_is_correct(self, tamara_fhir_context):
-        result = audit_hcc_gaps(tamara_fhir_context)
-        assert result["note_count"] == 1
-
-    def test_empty_patient_notes_text_is_placeholder(self, empty_fhir_context):
-        """A patient with no notes should return a clear placeholder."""
-        result = audit_hcc_gaps(empty_fhir_context)
+        assert result["projected_raf"] == 0.0
+        assert result["raf_delta"] == 0.0
+        assert result["gaps"] == []
         assert "No clinical notes" in result["clinical_notes_text"]
-        assert result["note_count"] == 0
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# TestHCCReference — V28 reference table for Po's agent
-# ─────────────────────────────────────────────────────────────────────────────
-
-class TestHCCReference:
-    """
-    Po's agent uses hcc_reference_v28 to map clinical findings to ICD-10 codes.
-    These tests ensure the reference is correct and complete.
-    """
-
-    def test_hcc_reference_is_dict(self, tamara_fhir_context):
-        result = audit_hcc_gaps(tamara_fhir_context)
-        assert isinstance(result["hcc_reference_v28"], dict)
-
-    def test_hcc_reference_includes_e11_40(self, tamara_fhir_context):
-        """E11.40 (the neuropathy upgrade code) must be in the reference."""
-        result = audit_hcc_gaps(tamara_fhir_context)
-        assert "E11.40" in result["hcc_reference_v28"]
-
-    def test_hcc_reference_excludes_non_hcc_codes(self, tamara_fhir_context):
-        """I10 (hypertension, HCC 0) should not appear in the reference."""
-        result = audit_hcc_gaps(tamara_fhir_context)
-        assert "I10" not in result["hcc_reference_v28"]
-
-    def test_hcc_reference_entry_has_correct_shape(self, tamara_fhir_context):
-        """Each reference entry must have hcc, label, raf."""
-        result = audit_hcc_gaps(tamara_fhir_context)
-        entry = result["hcc_reference_v28"]["E11.40"]
-        assert "hcc"   in entry
-        assert "label" in entry
-        assert "raf"   in entry
-        assert entry["hcc"] == 18
-        assert abs(entry["raf"] - 0.302) < 0.001
-
-    def test_hcc_reference_all_entries_have_positive_hcc(self, tamara_fhir_context):
-        """All entries in the reference must have hcc > 0."""
-        result = audit_hcc_gaps(tamara_fhir_context)
-        for code, entry in result["hcc_reference_v28"].items():
-            assert entry["hcc"] > 0, f"{code} has hcc=0 but is in the reference"

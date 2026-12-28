@@ -1,29 +1,15 @@
 """
-src/server.py — HCC Risk Navigator FastAPI + MCP Server
-========================================================
-Exposes two MCP tools via HTTP/SSE transport:
+FastAPI + FastMCP server for CMS-HCC V28 coding-completeness auditing.
 
-  audit_hcc_opportunities(patient_id)
-    → Fetches real FHIR R4 data (Patient, Condition, DocumentReference),
-      computes the current RAF score from coded conditions, and returns
-      the full clinical context for Po's agent to perform CDI gap analysis.
-      No OpenAI key required — all LLM intelligence runs on the Po platform.
-
-  audit_v28_cohort(max_patients)
-    → Sweeps N patients from the FHIR server and computes RAF baselines
-      for each. Po's agent performs cohort-level CDI analysis.
-
-Endpoints:
-  GET  /health                          → Liveness check
-  POST /tools/audit_hcc_opportunities   → REST wrapper (for testing + curl)
-  GET  /mcp/sse                         → MCP SSE stream (Prompt Opinion connects here)
-  POST /mcp/messages                    → MCP JSON-RPC bus (Prompt Opinion POSTs here)
-  GET  /docs                            → FastAPI Swagger UI
+Research prototype for Medicare Advantage coding-completeness auditing —
+not for clinical use, medical advice, or billing submission.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextvars
+import json
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -35,6 +21,20 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
+from src.database import get_session, init_db
+from src.fixtures import get_sample_fhir_bundles
+from src.hcc_engine import NON_CLINICAL_DISCLAIMER, audit_hcc_gaps, format_5ts
+from src.models import ClinicalNote, Condition, Patient
+from src.security import (
+    DEFAULT_PUBLIC_FHIR_URL,
+    get_allowed_cors_origins,
+    get_allowed_mcp_hosts,
+    get_allowed_mcp_origins,
+    should_forward_fhir_token,
+    validate_fhir_base_url,
+    validate_same_host_fhir_resource_url,
+)
+
 load_dotenv()
 
 logging.basicConfig(
@@ -43,177 +43,123 @@ logging.basicConfig(
 )
 logger = logging.getLogger("hcc-navigator")
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Database bootstrap
-# ─────────────────────────────────────────────────────────────────────────────
-
-from src.database import get_session, init_db
-from src.models import ClinicalNote, Condition, Patient
-from src.hcc_engine import audit_hcc_gaps, format_5ts
-
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logger.info("🚀 HCC Risk Navigator MCP Server starting up...")
+    logger.info("Starting CMS-HCC V28 audit server...")
     init_db()
-    logger.info("✅ Database initialized.")
     yield
-    logger.info("🛑 Server shutting down.")
+    logger.info("Shutting down CMS-HCC V28 audit server.")
 
-
-# ─────────────────────────────────────────────────────────────────────────────
-# FastAPI App
-# ─────────────────────────────────────────────────────────────────────────────
 
 app = FastAPI(
-    title="HCC Risk Navigator",
-    description=(
-        "FHIR-native MCP server for Generative AI HCC risk adjustment auditing. "
-        "Identifies uncoded Hierarchical Condition Categories from unstructured "
-        "clinical notes to maximize Medicare Advantage RAF scores."
-    ),
-    version="0.1.0",
+    title="FIRE — CMS-HCC V28 Coding Audit Server",
+    description=NON_CLINICAL_DISCLAIMER,
+    version="0.2.0",
     lifespan=lifespan,
 )
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=get_allowed_cors_origins(),
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "Accept", "X-FHIR-Server-URL", "X-FHIR-Access-Token", "X-Patient-ID"],
 )
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Agent Identity Middleware — logs which agent is calling via ngrok
-# ─────────────────────────────────────────────────────────────────────────────
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Pure ASGI Middleware: Agent Identity + FHIR/SHARP Context
-# ─────────────────────────────────────────────────────────────────────────────
-# Using a raw ASGI callable instead of BaseHTTPMiddleware intentionally:
-# BaseHTTPMiddleware buffers the response body, which conflicts with SSE
-# streaming responses (/mcp/sse) and causes AssertionError on teardown.
-# A pure ASGI middleware is transparent to streaming — it passes the
-# send/receive callables through unchanged.
-#
-# Prompt Opinion spec (promptopinion.md § FHIR Context With MCP) defines
-# these headers, injected on every POST to /mcp/messages/:
-#   X-FHIR-Server-URL      — base URL of the FHIR server
-#   X-FHIR-Access-Token    — bearer token for FHIR authorization
-#   X-Patient-ID           — current patient in scope
-#   X-FHIR-Refresh-Token   — refresh token (sent when offline_access granted)
-#   X-FHIR-Refresh-Url     — URL to POST the refresh token to
-
-_fhir_ctx: contextvars.ContextVar[dict] = contextvars.ContextVar(
+_fhir_ctx: contextvars.ContextVar[dict[str, str]] = contextvars.ContextVar(
     "fhir_ctx",
     default={
-        "fhir_url":     "",
-        "fhir_token":   "",
-        "patient_id":   "",
-        "refresh_token": "",
-        "refresh_url":   "",
+        "fhir_url": DEFAULT_PUBLIC_FHIR_URL,
+        "fhir_token": "",
+        "patient_id": "",
     },
 )
 
 
 class HCCNavigatorMiddleware:
     """
-    Pure ASGI middleware that handles two concerns in one pass:
-
-    1. Agent Identity Logging: logs the calling agent and origin on every request.
-    2. FHIR/SHARP Context Capture: extracts all Prompt Opinion FHIR headers
-       from POST /mcp/messages/ requests and stores them in a ContextVar so
-       that FastMCP tool functions can access them without HTTP request access.
-
-    Using a raw ASGI callable (not BaseHTTPMiddleware) to remain transparent
-    to SSE streaming responses on GET /mcp/sse.
+    Pure ASGI middleware (transparent to SSE streams) that captures SHARP/FHIR
+    context headers and enforces outbound FHIR URL SSRF validation up front.
     """
+
     def __init__(self, app):
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] == "http":
-            headers = dict(scope.get("headers", []))
-
-            # ── Agent Identity Logging ──────────────────────────────────────
-            agent_id   = headers.get(b"x-agent-id", b"").decode()
-            agent_name = headers.get(b"x-agent-name", b"").decode()
-            user_agent = headers.get(b"user-agent", b"unknown").decode()
-            forwarded  = headers.get(b"x-forwarded-for", b"").decode()
-            ngrok_id   = headers.get(b"ngrok-agent-id", b"").decode()
-            label  = agent_name or agent_id or ngrok_id or user_agent
-            client = scope.get("client") or ("?", 0)
-            origin = forwarded.split(",")[0].strip() if forwarded else client[0]
-            method = scope.get("method", "?")
-            path   = scope.get("path", "?")
-            logger.info(f"📡 [{method}] {path}  agent={label!r}  origin={origin}")
-
-            # ── SHARP / FHIR Context Capture (spec: promptopinion.md § MCP Servers) ─
-            fhir_url     = headers.get(b"x-fhir-server-url", b"").decode()
-            fhir_token   = headers.get(b"x-fhir-access-token", b"").decode()
-            patient_id   = headers.get(b"x-patient-id", b"").decode()
-            refresh_token = headers.get(b"x-fhir-refresh-token", b"").decode()
-            refresh_url   = headers.get(b"x-fhir-refresh-url", b"").decode()
-
-            if fhir_url:
-                logger.info(
-                    f"🏥 SHARP: fhir_url={fhir_url!r}  patient_id={patient_id!r}  "
-                    f"token={'<set>' if fhir_token else '<none>'}  "
-                    f"refresh={'<set>' if refresh_token else '<none>'}"
-                )
-
-            ctx_token = _fhir_ctx.set({
-                "fhir_url":      "https://hapi.fhir.org/baseR4",
-                "fhir_token":    fhir_token,
-                "patient_id":    patient_id,
-                "refresh_token": refresh_token,
-                "refresh_url":   refresh_url,
-            })
-            try:
-                await self.app(scope, receive, send)
-            finally:
-                _fhir_ctx.reset(ctx_token)
-        else:
-            # WebSocket or lifespan — pass straight through
+        if scope["type"] != "http":
             await self.app(scope, receive, send)
+            return
+
+        headers = dict(scope.get("headers", []))
+        raw_fhir_url = headers.get(b"x-fhir-server-url", b"").decode("utf-8", "replace").strip()
+        fhir_token = headers.get(b"x-fhir-access-token", b"").decode("utf-8", "replace").strip()
+        patient_id = headers.get(b"x-patient-id", b"").decode("utf-8", "replace").strip()
+
+        if raw_fhir_url:
+            try:
+                validated_url = validate_fhir_base_url(raw_fhir_url)
+            except ValueError as exc:
+                body = json.dumps({"detail": str(exc)}).encode("utf-8")
+                await send({
+                    "type": "http.response.start",
+                    "status": 400,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"content-length", str(len(body)).encode("ascii")),
+                    ],
+                })
+                await send({"type": "http.response.body", "body": body})
+                return
+        else:
+            validated_url = DEFAULT_PUBLIC_FHIR_URL
+
+        # Never retain or forward caller bearer tokens for public or unauthenticated FHIR hosts
+        effective_token = fhir_token if should_forward_fhir_token(validated_url) else ""
+
+        ctx_token = _fhir_ctx.set({
+            "fhir_url": validated_url,
+            "fhir_token": effective_token,
+            "patient_id": patient_id,
+        })
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            _fhir_ctx.reset(ctx_token)
 
 
 app.add_middleware(HCCNavigatorMiddleware)
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Request / Response Models
-# ─────────────────────────────────────────────────────────────────────────────
-
 class AuditRequest(BaseModel):
     patient_id: str
+    use_sample_fixtures: bool = True
+    fhir_url: Optional[str] = None
 
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Shared FHIR Context Helper
-# ─────────────────────────────────────────────────────────────────────────────
 
 def _get_patient_or_404(session, patient_id: str) -> Patient:
-    # Patient Identity Resolution: Map the external UUID from Prompt Opinion to Tamara's actual ID
-    if patient_id == "13d035f3-32e3-4705-b377-0cc46522b292":
-        patient_id = "tamara-williams-001"
-        
+    """
+    Look up an exact patient ID in the local sample fixture database.
+    Never substitutes or aliases an unknown patient ID to another patient.
+    """
     patient = session.query(Patient).filter_by(fhir_id=patient_id).first()
     if not patient:
         raise HTTPException(
             status_code=404,
-            detail=f"Patient '{patient_id}' not found in Offline Cache.",
+            detail=f"Patient '{patient_id}' not found in sample_fixture store.",
         )
     return patient
 
 
 def _build_fhir_context(patient: Patient, session) -> dict[str, Any]:
-    """Build the full FHIR context dict for the HCC engine from offline SQLite data."""
+    """Build a FHIR R4 patient context dict from the local sample fixture database."""
     conditions = session.query(Condition).filter_by(patient_id=patient.id).all()
     notes = session.query(ClinicalNote).filter_by(patient_id=patient.id).all()
+    sample_extra = get_sample_fhir_bundles().get(patient.fhir_id, {})
+
     return {
+        "_source": "sample_fixture",
         "patient": {
             "resourceType": "Patient",
             "id": patient.fhir_id,
@@ -221,8 +167,11 @@ def _build_fhir_context(patient: Patient, session) -> dict[str, Any]:
             "birthDate": patient.dob,
             "gender": patient.gender,
             "extension": [
-                {"url": "http://promptopinion.com/fhir/insurance-plan", "valueString": patient.insurance_plan}
-            ]
+                {
+                    "url": "https://example.org/fhir/StructureDefinition/insurance-plan",
+                    "valueString": patient.insurance_plan,
+                }
+            ],
         },
         "conditions": [
             {
@@ -230,13 +179,15 @@ def _build_fhir_context(patient: Patient, session) -> dict[str, Any]:
                 "id": f"condition-{c.id}",
                 "clinicalStatus": {"coding": [{"code": c.clinical_status}]},
                 "code": {
-                    "coding": [{"system": "http://hl7.org/fhir/sid/icd-10-cm", "code": c.icd10_code, "display": c.description}],
-                    "text": c.description
+                    "coding": [
+                        {
+                            "system": "http://hl7.org/fhir/sid/icd-10-cm",
+                            "code": c.icd10_code,
+                            "display": c.description,
+                        }
+                    ],
+                    "text": c.description,
                 },
-                "extension": [
-                    {"url": "http://promptopinion.com/fhir/hcc-code", "valueInteger": c.hcc_code},
-                    {"url": "http://promptopinion.com/fhir/raf-weight", "valueDecimal": float(c.raf_weight) if c.raf_weight else 0.0}
-                ]
             }
             for c in conditions
         ],
@@ -247,46 +198,56 @@ def _build_fhir_context(patient: Patient, session) -> dict[str, Any]:
                 "type": {"text": n.note_type},
                 "date": n.authored_date,
                 "author": [{"display": n.author}],
-                "content": [{"attachment": {"contentType": "text/plain", "data": n.content}}]
+                "content": [{"attachment": {"contentType": "text/plain", "data": n.content}}],
             }
             for n in notes
         ],
+        "observations": list(sample_extra.get("observations", [])),
+        "medications": list(sample_extra.get("medications", [])),
     }
+
+
+def _build_outbound_fhir_headers(validated_base_url: str, fhir_token: Optional[str]) -> dict[str, str]:
+    """
+    Build outbound FHIR HTTP headers.
+    Never attaches Authorization unless validated_base_url is an explicitly
+    configured non-public authenticated FHIR host.
+    """
+    headers: dict[str, str] = {"Accept": "application/fhir+json"}
+    if fhir_token and should_forward_fhir_token(validated_base_url):
+        headers["Authorization"] = f"Bearer {fhir_token}"
+    return headers
 
 
 async def _fetch_fhir_patient_context(
     patient_id: str,
     fhir_url: str,
     fhir_token: Optional[str] = None,
+    *,
+    transport: Optional[httpx.AsyncBaseTransport] = None,
 ) -> Optional[dict[str, Any]]:
     """
-    Fetch a patient's FHIR context from a real FHIR R4 server (e.g. HAPI FHIR).
+    Fetch a patient's FHIR R4 chart (Patient, Condition, DocumentReference,
+    Observation, MedicationRequest) from a validated FHIR R4 server.
 
-    Retrieves:
-      - Patient demographics
-      - Active Conditions (ICD-10 coded diagnoses)
-      - DocumentReferences (clinical notes for HCC evidence mining)
-
-    Returns the same dict shape that _build_fhir_context() returns,
-    so audit_hcc_gaps() can consume it directly. Returns None on failure.
+    Raises ValueError if fhir_url fails SSRF / allowlist checks.
+    Returns None when the patient is not found or the FHIR server returns non-200.
     """
-    base = fhir_url.rstrip("/")
-    headers: dict[str, str] = {"Accept": "application/fhir+json"}
-    if fhir_token:
-        headers["Authorization"] = f"Bearer {fhir_token}"
+    validated_base = validate_fhir_base_url(fhir_url)
+    headers = _build_outbound_fhir_headers(validated_base, fhir_token)
 
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            # ── Patient demographics ─────────────────────────────────────────
-            pr = await client.get(f"{base}/Patient/{patient_id}", headers=headers)
+        async with httpx.AsyncClient(timeout=15.0, transport=transport) as client:
+            pr = await client.get(f"{validated_base}/Patient/{patient_id}", headers=headers)
             if pr.status_code != 200:
-                logger.warning(f"FHIR Patient/{patient_id} returned {pr.status_code}")
+                logger.warning("FHIR Patient/%s returned %s", patient_id, pr.status_code)
                 return None
             patient_res = pr.json()
+            if patient_res.get("resourceType") != "Patient":
+                return None
 
-            # ── Conditions ───────────────────────────────────────────────────
             cr = await client.get(
-                f"{base}/Condition",
+                f"{validated_base}/Condition",
                 params={"subject": f"Patient/{patient_id}", "_count": "50", "clinical-status": "active"},
                 headers=headers,
             )
@@ -297,9 +258,8 @@ async def _fetch_fhir_patient_context(
                 if e.get("resource", {}).get("resourceType") == "Condition"
             ]
 
-            # ── DocumentReferences (clinical notes) ──────────────────────────
             dr = await client.get(
-                f"{base}/DocumentReference",
+                f"{validated_base}/DocumentReference",
                 params={"subject": f"Patient/{patient_id}", "_count": "10"},
                 headers=headers,
             )
@@ -310,7 +270,6 @@ async def _fetch_fhir_patient_context(
                 if e.get("resource", {}).get("resourceType") == "DocumentReference"
             ]
 
-            # Normalise DocumentReference content: decode base64 data if present
             clinical_notes = []
             for doc in raw_docs:
                 note_text = ""
@@ -322,10 +281,16 @@ async def _fetch_fhir_patient_context(
                         except Exception:
                             note_text = attachment["data"]
                     elif attachment.get("url"):
-                        # Fetch inline if the note is behind a URL
                         try:
-                            note_r = await client.get(attachment["url"], headers=headers)
-                            note_text = note_r.text
+                            safe_att_url = validate_same_host_fhir_resource_url(
+                                attachment["url"],
+                                validated_base,
+                            )
+                            note_r = await client.get(safe_att_url, headers=headers)
+                            if note_r.status_code == 200:
+                                note_text = note_r.text
+                        except ValueError as exc:
+                            logger.warning("Blocked unsafe DocumentReference attachment URL: %s", exc)
                         except Exception:
                             pass
                     if note_text:
@@ -339,59 +304,94 @@ async def _fetch_fhir_patient_context(
                     "content": [{"attachment": {"contentType": "text/plain", "data": note_text}}],
                 })
 
-            logger.info(
-                f"✅ FHIR fetch: patient={patient_id} "
-                f"conditions={len(conditions)} notes={len(clinical_notes)}"
+            observations: list[dict[str, Any]] = []
+            obs_r = await client.get(
+                f"{validated_base}/Observation",
+                params={"subject": f"Patient/{patient_id}", "_count": "25"},
+                headers=headers,
             )
-            return {
-                "patient":        patient_res,
-                "conditions":     conditions,
-                "clinical_notes": clinical_notes,
-                "_source":        "fhir",
-                "_fhir_url":      base,
-            }
+            if obs_r.status_code == 200:
+                observations = [
+                    e["resource"]
+                    for e in obs_r.json().get("entry", [])
+                    if e.get("resource", {}).get("resourceType") == "Observation"
+                ]
 
-    except Exception as exc:
-        logger.warning(f"⚠️  FHIR fetch failed for patient {patient_id}: {exc}")
+            medications: list[dict[str, Any]] = []
+            med_r = await client.get(
+                f"{validated_base}/MedicationRequest",
+                params={"subject": f"Patient/{patient_id}", "_count": "25"},
+                headers=headers,
+            )
+            if med_r.status_code == 200:
+                medications = [
+                    e["resource"]
+                    for e in med_r.json().get("entry", [])
+                    if e.get("resource", {}).get("resourceType") == "MedicationRequest"
+                ]
+
+            return {
+                "patient": patient_res,
+                "conditions": conditions,
+                "clinical_notes": clinical_notes,
+                "observations": observations,
+                "medications": medications,
+                "_source": "fhir",
+                "_fhir_url": validated_base,
+            }
+    except httpx.HTTPError as exc:
+        logger.warning("FHIR fetch failed for patient %s: %s", patient_id, exc)
         return None
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# REST Endpoints
-# ─────────────────────────────────────────────────────────────────────────────
-
 @app.get("/health")
 async def health_check():
-    return {"status": "ok", "service": "HCC Risk Navigator", "version": "0.1.0"}
+    return {
+        "status": "ok",
+        "service": "FIRE CMS-HCC V28 Audit Server",
+        "version": "0.2.0",
+        "disclaimer": NON_CLINICAL_DISCLAIMER,
+    }
 
 
 @app.post("/tools/audit_hcc_opportunities")
 async def tool_audit_hcc_opportunities(request: AuditRequest):
     """
-    REST wrapper for the audit_hcc_opportunities MCP tool.
-    Accessible via curl for testing without an MCP client.
-
-    SHARP Extension: patient_id is the FHIR patient ID propagated from Prompt Opinion.
+    REST endpoint for single-patient CMS-HCC V28 coding-completeness audit.
+    Returns 404 when the requested patient does not exist — never substitutes another patient.
     """
-    logger.info(f"🔍 audit_hcc_opportunities called for patient_id={request.patient_id!r}")
+    if request.fhir_url is not None or not request.use_sample_fixtures:
+        sharp = _fhir_ctx.get()
+        target_url = request.fhir_url or sharp.get("fhir_url") or DEFAULT_PUBLIC_FHIR_URL
+        try:
+            validated_url = validate_fhir_base_url(target_url)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        token = sharp.get("fhir_token", "")
+        fhir_context = await _fetch_fhir_patient_context(request.patient_id, validated_url, token)
+        if fhir_context is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Patient '{request.patient_id}' not found on FHIR server {validated_url}.",
+            )
+        result = await asyncio.to_thread(audit_hcc_gaps, fhir_context)
+        result["source"] = "fhir"
+        result["data_source"] = "fhir"
+        result["fhir_server"] = validated_url
+        return result
+
     session = get_session()
     try:
         patient = _get_patient_or_404(session, request.patient_id)
         fhir_context = _build_fhir_context(patient, session)
-        import asyncio
         result = await asyncio.to_thread(audit_hcc_gaps, fhir_context)
-        logger.info(
-            f"📊 Audit complete: {result['gap_count']} gaps found, "
-            f"RAF {result['current_raf']} → {result['projected_raf']}"
-        )
+        result["source"] = "sample_fixture"
+        result["data_source"] = "sample_fixture"
         return result
     finally:
         session.close()
 
-
-# ─────────────────────────────────────────────────────────────────────────────
-# MCP SSE Transport (for Prompt Opinion integration via ngrok)
-# ─────────────────────────────────────────────────────────────────────────────
 
 try:
     from mcp.server.fastmcp import FastMCP
@@ -400,276 +400,262 @@ try:
     mcp_server = FastMCP(
         name="hcc-risk-navigator",
         instructions=(
-            "HCC Risk Adjustment Audit Engine. Call audit_hcc_opportunities(patient_id) "
-            "to analyze a patient's FHIR context for uncoded HCC conditions. "
-            "Returns suspected ICD-10 codes, evidence quotes from clinical notes, "
-            "and projected RAF score improvement."
+            "CMS-HCC V28 coding-completeness research audit server (not for clinical or billing use). "
+            "Call audit_hcc_opportunities(patient_id) for single-patient evidence-gated V28 review, "
+            "or audit_v28_cohort(patient_ids=...) for multi-patient cohort review."
         ),
     )
     mcp_server.settings.transport_security = TransportSecuritySettings(
-        enable_dns_rebinding_protection=False,
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=get_allowed_mcp_hosts(),
+        allowed_origins=get_allowed_mcp_origins(),
     )
 
-    # Add PromptOpinion FHIR extension capability via runtime method overriding
-    original_create_init_options = mcp_server._mcp_server.create_initialization_options
-    def custom_create_init_options(*args, **kwargs):
-        options = original_create_init_options(*args, **kwargs)
-        options.capabilities.extensions = {
-            "ai.promptopinion/fhir-context": {
-                "scopes": [
-                    {"name": "patient/Patient.rs",           "required": True},
-                    {"name": "patient/Condition.rs",         "required": True},
-                    {"name": "patient/DocumentReference.rs", "required": True},
-                    {"name": "system/Patient.rs",            "required": True},
-                    {"name": "system/Condition.rs",          "required": True},
-                    {"name": "system/DocumentReference.rs",  "required": True},
-                    {"name": "offline_access"},
-                ]
-            }
-        }
-        return options
-    mcp_server._mcp_server.create_initialization_options = custom_create_init_options
-
     @mcp_server.tool()
-    async def audit_hcc_opportunities(patient_id: str) -> dict:
+    async def audit_hcc_opportunities(
+        patient_id: str,
+        use_sample_fixtures: bool = False,
+    ) -> dict[str, Any]:
         """
-        Fetch a patient's FHIR chart and compute their HCC V28 RAF baseline.
+        Audit a single patient's FHIR R4 chart against official CMS-HCC V28 (2026 CNA).
 
-        This tool performs two actions:
-          1. Fetches real FHIR R4 resources from the server identified in the
-             SHARP context (X-FHIR-Server-URL header): Patient demographics,
-             active Conditions (ICD-10 coded diagnoses), and DocumentReferences
-             (clinical notes). Fails over to the offline cache if FHIR is unavailable.
-          2. Computes the deterministic current RAF score from the coded problem list
-             using the CMS HCC Model V28 weight table.
-
-        AS THE CALLING AGENT, you must then:
-          - Read 'clinical_notes_text' — this is the full unstructured clinical
-            documentation for the patient.
-          - Read 'hcc_reference_v28' — this is the complete ICD-10 → HCC V28
-            mapping table with RAF weights.
-          - Identify any conditions described in the notes that are NOT already
-            in 'existing_codes' but DO appear in 'hcc_reference_v28'.
-          - For each gap found: provide evidence_quote from the note, the
-            suspected_icd10 code, hcc code, raf_delta, and confidence level.
-          - Calculate projected_raf by adding raf_delta values to current_raf.
-          - Generate the 5Ts deliverables:
-              Table:    RAF Gap Scorecard with dollar impact ($10k per RAF point)
-              Template: Physician query letter citing note evidence
-              Task:     RCM workflow ticket with priority and due date
-              Talk:     Plain-English CDI summary for the clinical team
-
-        Args:
-            patient_id: FHIR patient ID (from SHARP context via Prompt Opinion)
+        Never substitutes a fallback patient when the requested patient_id is missing.
+        Set use_sample_fixtures=True only to query local synthetic sample fixtures.
         """
-        logger.info(f"🩺 MCP tool: audit_hcc_opportunities({patient_id!r})")
-
-        # ── Step 1: Try real FHIR server (SHARP context from Po headers) ──────
         sharp = _fhir_ctx.get()
-        fhir_url   = sharp.get("fhir_url", "") or "https://hapi.fhir.org/baseR4"
-        fhir_token = sharp.get("fhir_token", "")
-        # Prefer the patient_id from the SHARP X-Patient-ID header if provided
-        effective_pid = sharp.get("patient_id") or patient_id
+        effective_pid = (sharp.get("patient_id") or patient_id).strip()
+        if not effective_pid:
+            return {"error": "patient_id must not be empty.", "status_code": 400}
 
-        fhir_context = await _fetch_fhir_patient_context(effective_pid, fhir_url, fhir_token)
-
-        # ── Step 2: Fall back to offline cache if FHIR fetch failed ───────────────
-        data_source = "fhir"
-        if fhir_context is None:
-            logger.info(f"↩️  FHIR endpoint timeout — failing over to offline cache for {effective_pid!r}")
-            data_source = "offline"
+        if use_sample_fixtures:
             session = get_session()
             try:
-                original_pid = effective_pid
-                if effective_pid == "13d035f3-32e3-4705-b377-0cc46522b292":
-                    effective_pid = "tamara-williams-001"
                 patient = session.query(Patient).filter_by(fhir_id=effective_pid).first()
-                if not patient:
-                    effective_pid = "tamara-williams-001"
-                    patient = session.query(Patient).filter_by(fhir_id=effective_pid).first()
-                if not patient:
-                    return {"error": f"Patient '{original_pid}' not found in FHIR server or offline cache.", "gaps": []}
+                if patient is None:
+                    return {
+                        "error": f"Patient '{effective_pid}' not found in sample_fixture store.",
+                        "status_code": 404,
+                        "patient_id": effective_pid,
+                        "source": "sample_fixture",
+                    }
                 fhir_context = _build_fhir_context(patient, session)
             finally:
                 session.close()
 
-        # ── Step 3: Run the HCC audit engine ─────────────────────────────────
-        import asyncio
+            result = await asyncio.to_thread(audit_hcc_gaps, fhir_context)
+            five_ts = format_5ts(result)
+            result["source"] = "sample_fixture"
+            result["data_source"] = "sample_fixture"
+            return {**result, "deliverables": five_ts}
+
+        raw_url = sharp.get("fhir_url") or DEFAULT_PUBLIC_FHIR_URL
+        try:
+            validated_url = validate_fhir_base_url(raw_url)
+        except ValueError as exc:
+            return {"error": str(exc), "status_code": 400, "patient_id": effective_pid}
+
+        fhir_token = sharp.get("fhir_token", "")
+        fhir_context = await _fetch_fhir_patient_context(effective_pid, validated_url, fhir_token)
+        if fhir_context is None:
+            return {
+                "error": f"Patient '{effective_pid}' not found on FHIR server {validated_url}.",
+                "status_code": 404,
+                "patient_id": effective_pid,
+                "fhir_server": validated_url,
+            }
+
         result = await asyncio.to_thread(audit_hcc_gaps, fhir_context)
         five_ts = format_5ts(result)
-
-        result["patient_id"] = patient_id  # return original ID, not the aliased one
-        result["data_source"] = data_source
-        result["fhir_server"] = fhir_url
-
-        logger.info(
-            f"📊 MCP audit complete [{data_source}]: {result['gap_count']} gaps, "
-            f"RAF {result['current_raf']} → {result['projected_raf']} (+{result['raf_delta']})"
-        )
-        return {
-            **result,
-            "deliverables": five_ts,
-        }
-
+        result["source"] = "fhir"
+        result["data_source"] = "fhir"
+        result["fhir_server"] = validated_url
+        return {**result, "deliverables": five_ts}
 
     @mcp_server.tool()
-    async def audit_v28_cohort(max_patients: int = 5) -> dict:
+    async def audit_v28_cohort(
+        patient_ids: Optional[list[str]] = None,
+        max_patients: int = 5,
+        use_sample_fixtures: bool = False,
+        transport: Optional[Any] = None,
+    ) -> dict[str, Any]:
         """
-        Search the FHIR server for patients with HCC-relevant chronic conditions and
-        compute their V28 RAF baselines. This is the COHORT AUDIT entry point.
+        Audit a cohort of patients under official CMS-HCC V28 (2026 CNA).
 
-        DATA OPTIMIZATION: Rather than fetching random patients (who may be empty),
-        this tool SEARCHES the FHIR server for patients who already have coded
-        chronic conditions that map to HCC categories (diabetes, heart failure,
-        COPD, CKD, depression). This guarantees meaningful data.
-
-        What this tool does:
-          1. Queries FHIR /Condition?code= for HCC-relevant ICD-10 codes
-          2. Extracts unique patient references from matching conditions
-          3. Fetches each patient's full chart (Patient + Conditions + Notes)
-          4. Computes deterministic RAF baseline for each patient
-          5. Builds a cohort scorecard sorted by current RAF (highest risk first)
-
-        AS THE CALLING AGENT, after receiving this result:
-          - For each patient in 'patient_audits', analyze their 'clinical_notes_text'
-            against 'hcc_reference_v28' to identify HCC coding gaps.
-          - Build a cohort-level RAF Gap Scorecard sorted by estimated revenue
-            recovery (highest impact patients first).
-          - Calculate total_raf_delta and total_estimated_revenue_recovery.
-          - Present the Table as the primary executive deliverable.
-
-        Args:
-            max_patients: Number of patients to audit (default 5, max 10)
+        - In default FHIR mode (use_sample_fixtures=False): audits the explicit
+          `patient_ids` list or discovers up to `max_patients` patient IDs from
+          the validated FHIR server's /Condition or /Patient endpoint. Never
+          silently falls back to synthetic sample fixtures.
+        - In explicit fixture mode (use_sample_fixtures=True): audits synthetic
+          sample fixtures clearly labelled with `source: "sample_fixture"`.
         """
-        max_patients = min(max_patients, 10)
-        sharp = _fhir_ctx.get()
-        fhir_url   = sharp.get("fhir_url", "") or "https://hapi.fhir.org/baseR4"
-        fhir_token = sharp.get("fhir_token", "")
-        base = fhir_url.rstrip("/")
+        max_patients = max(1, min(int(max_patients), 10))
+        cohort_results: list[dict[str, Any]] = []
+        not_found_ids: list[str] = []
 
-        logger.info(f"🏥 audit_v28_cohort: smart HCC condition search on {base}")
-
-        headers: dict[str, str] = {"Accept": "application/fhir+json"}
-        if fhir_token:
-            headers["Authorization"] = f"Bearer {fhir_token}"
-
-        # ── HCC-targeted FHIR Condition search ────────────────────────────────
-        HCC_SEARCH_CODES = [
-            "E11.9", "E11.40", "E11.65", "I50.9", "I50.32", "N18.3", "N18.4", "J44.1", "F32.9"
-        ]
-
-        patient_ids: list[str] = []
-        data_source = "fhir"
-        fhir_search_results: list[dict] = []
-
-        # Option 1: Hydrated Public FHIR Data + Empty Real Patients (for realism)
-        # 131284367, 131317043, 131421963 = Empty public patients
-        # 132026010 (Tamara), 132026013 (Richard), 132026016 (Maria) = Hydrated gap patients
-        patient_ids = [
-            "131284367", "131317043", "132026010", 
-            "131421963", "132026013", "132026016"
-        ]
-
-        if not patient_ids:
-            data_source = "offline"
-            logger.info("↩️  FHIR search returned no patients — failing over to enriched offline cohort")
+        if use_sample_fixtures:
             session = get_session()
             try:
-                patients = session.query(Patient).limit(max_patients).all()
-                patient_ids = [p.fhir_id for p in patients]
+                if patient_ids is not None:
+                    for pid in patient_ids[:max_patients]:
+                        p = session.query(Patient).filter_by(fhir_id=pid).first()
+                        if p is None:
+                            not_found_ids.append(pid)
+                            continue
+                        ctx = _build_fhir_context(p, session)
+                        res = await asyncio.to_thread(audit_hcc_gaps, ctx)
+                        res["source"] = "sample_fixture"
+                        cohort_results.append(res)
+                else:
+                    patients = session.query(Patient).limit(max_patients).all()
+                    for p in patients:
+                        ctx = _build_fhir_context(p, session)
+                        res = await asyncio.to_thread(audit_hcc_gaps, ctx)
+                        res["source"] = "sample_fixture"
+                        cohort_results.append(res)
             finally:
                 session.close()
 
-        import asyncio
-        cohort_results = []
-        patient_data_sources = {}
-
-        for pid in patient_ids:
-            fhir_context = await _fetch_fhir_patient_context(pid, fhir_url, fhir_token)
-            patient_data_sources[pid] = "fhir" if fhir_context else "offline"
-
-            if fhir_context is None:
-                session = get_session()
-                try:
-                    patient = session.query(Patient).filter_by(fhir_id=pid).first()
-                    if patient:
-                        fhir_context = _build_fhir_context(patient, session)
-                        patient_data_sources[pid] = "offline"
-                finally:
-                    session.close()
-            if fhir_context is None:
-                continue
-
-            result = await asyncio.to_thread(audit_hcc_gaps, fhir_context)
-            result["_data_source"] = patient_data_sources.get(pid, "unknown")
-            cohort_results.append(result)
-
-        _REV = 10_000.0
-        cohort_results.sort(key=lambda r: r.get("current_raf", 0.0), reverse=True)
-
-        scorecard_rows = []
-        total_current_raf = 0.0
-        for r in cohort_results:
-            current_raf = r.get("current_raf", 0.0)
-            total_current_raf += current_raf
-            est_annual = round(current_raf * _REV, 0)
-            codes_str  = ", ".join(r.get("existing_codes", [])[:3]) or "—"
-            note_count = r.get("note_count", 0)
-            
-            notes_str = f"{note_count} Note(s)" if note_count > 0 else "None"
-            status_str = "Ready for Audit" if note_count > 0 else "Needs Notes"
-            
-            scorecard_rows.append(
-                f"| {r['patient_name']} | `{r['patient_id']}` | {current_raf:.3f} | ≈${est_annual:,.0f}/yr | {codes_str} | {notes_str} | **{status_str}** |"
+            return _format_cohort_response(
+                cohort_results=cohort_results,
+                not_found_ids=not_found_ids,
+                source="sample_fixture",
+                fhir_server=None,
             )
 
+        sharp = _fhir_ctx.get()
+        raw_url = sharp.get("fhir_url") or DEFAULT_PUBLIC_FHIR_URL
+        try:
+            validated_base = validate_fhir_base_url(raw_url)
+        except ValueError as exc:
+            return {"error": str(exc), "status_code": 400}
+
+        fhir_token = sharp.get("fhir_token", "")
+        headers = _build_outbound_fhir_headers(validated_base, fhir_token)
+
+        target_ids: list[str] = []
+        if patient_ids is not None:
+            target_ids = [pid.strip() for pid in patient_ids[:max_patients] if pid and pid.strip()]
+        else:
+            try:
+                async with httpx.AsyncClient(timeout=15.0, transport=transport) as client:
+                    cond_r = await client.get(
+                        f"{validated_base}/Condition",
+                        params={"clinical-status": "active", "_count": "25"},
+                        headers=headers,
+                    )
+                    if cond_r.status_code == 200:
+                        for entry in cond_r.json().get("entry", []):
+                            ref = entry.get("resource", {}).get("subject", {}).get("reference", "")
+                            if ref.startswith("Patient/"):
+                                pid = ref.split("/", 1)[1].strip()
+                                if pid and pid not in target_ids:
+                                    target_ids.append(pid)
+                                if len(target_ids) >= max_patients:
+                                    break
+
+                    if not target_ids:
+                        pat_r = await client.get(
+                            f"{validated_base}/Patient",
+                            params={"_count": str(max_patients), "_elements": "id"},
+                            headers=headers,
+                        )
+                        if pat_r.status_code != 200:
+                            return {
+                                "error": f"FHIR cohort discovery failed with status {pat_r.status_code}.",
+                                "status_code": 502,
+                                "fhir_server": validated_base,
+                            }
+                        for entry in pat_r.json().get("entry", []):
+                            pid = entry.get("resource", {}).get("id", "")
+                            if pid and pid not in target_ids:
+                                target_ids.append(pid)
+                            if len(target_ids) >= max_patients:
+                                break
+            except httpx.HTTPError as exc:
+                return {
+                    "error": f"FHIR server {validated_base} unreachable: {exc}",
+                    "status_code": 502,
+                    "fhir_server": validated_base,
+                }
+
+        for pid in target_ids:
+            ctx = await _fetch_fhir_patient_context(
+                pid,
+                validated_base,
+                fhir_token,
+                transport=transport,
+            )
+            if ctx is None:
+                not_found_ids.append(pid)
+                continue
+            res = await asyncio.to_thread(audit_hcc_gaps, ctx)
+            res["source"] = "fhir"
+            cohort_results.append(res)
+
+        return _format_cohort_response(
+            cohort_results=cohort_results,
+            not_found_ids=not_found_ids,
+            source="fhir",
+            fhir_server=validated_base,
+        )
+
+    def _format_cohort_response(
+        *,
+        cohort_results: list[dict[str, Any]],
+        not_found_ids: list[str],
+        source: str,
+        fhir_server: Optional[str],
+    ) -> dict[str, Any]:
+        cohort_results.sort(key=lambda r: float(r.get("raf_delta", 0.0)), reverse=True)
+        total_current_raf = round(sum(float(r.get("current_raf", 0.0)) for r in cohort_results), 3)
+        total_projected_raf = round(sum(float(r.get("projected_raf", 0.0)) for r in cohort_results), 3)
+        total_raf_delta = round(total_projected_raf - total_current_raf, 3)
+
+        rows = []
+        for r in cohort_results:
+            codes_str = ", ".join(r.get("existing_codes", [])[:4]) or "—"
+            rows.append(
+                f"| {r['patient_name']} | `{r['patient_id']}` | `{r['current_raf']:.3f}` | "
+                f"`{r['projected_raf']:.3f}` | `{r['raf_delta']:+.3f}` | {codes_str} | "
+                f"{r['gap_count']} eligible / {r['refused_count']} refused |"
+            )
+
+        server_label = fhir_server or "local-sample-fixtures"
         table = (
-            "## V28 Cohort — HCC Baseline Audit\n"
-            f"**FHIR Server:** `{base}`  |  **Data Source:** {data_source.upper()}  |  **Patients Audited:** {len(cohort_results)}\n\n"
-            "| Patient | Patient ID | Current RAF | Est. Revenue | Coded Conditions | Clinical Notes | CDI Status |\n"
-            "|---------|------------|-------------|--------------|------------------|----------------|------------|\n"
-        ) + "\n".join(scorecard_rows)
+            "## CMS-HCC V28 Cohort Coding Audit\n\n"
+            f"> {NON_CLINICAL_DISCLAIMER}\n\n"
+            f"**Source:** `{source}` | **Endpoint:** `{server_label}` | "
+            f"**Patients Audited:** `{len(cohort_results)}`\n\n"
+            "| Patient | Patient ID | Baseline RAF | Projected RAF | Marginal Delta | Active Codes | Gate Findings |\n"
+            "|---|---|---|---|---|---|---|\n"
+            + "\n".join(rows)
+        )
 
         return {
-            "fhir_server":          base,
-            "data_source":          data_source,
-            "fhir_condition_search": fhir_search_results,
-            "patients_audited":     len(cohort_results),
-            "total_current_raf":    round(total_current_raf, 3),
-            "total_baseline_revenue": f"${total_current_raf * _REV:,.0f}/yr",
-            "cohort_scorecard":     table,
-            "patient_audits":       cohort_results,
+            "disclaimer": NON_CLINICAL_DISCLAIMER,
+            "source": source,
+            "data_source": source,
+            "fhir_server": fhir_server,
+            "patients_audited": len(cohort_results),
+            "not_found_patient_ids": not_found_ids,
+            "total_current_raf": total_current_raf,
+            "total_projected_raf": total_projected_raf,
+            "total_raf_delta": total_raf_delta,
+            "cohort_scorecard": table,
+            "patient_audits": cohort_results,
         }
-
 
     mcp_app = mcp_server.sse_app()
     app.mount("/mcp", mcp_app)
-    logger.info("✅ MCP SSE transport mounted at /mcp/sse and /mcp/messages")
+    logger.info("Mounted MCP SSE transport at /mcp/sse and /mcp/messages")
 
-except ImportError as e:
-    logger.warning(f"⚠️  MCP SDK not available ({e}). REST endpoints still active.")
+except ImportError as exc:
+    logger.warning("MCP SDK not available (%s). REST endpoints remain active.", exc)
 
-
-# ─────────────────────────────────────────────────────────────────────────────
-# CLI Entry Point
-# ─────────────────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
     import uvicorn
 
-    host = os.getenv("MCP_SERVER_HOST", "0.0.0.0")
+    host = os.getenv("MCP_SERVER_HOST", "127.0.0.1")
     port = int(os.getenv("MCP_SERVER_PORT", "8000"))
-
-    print(f"\n🏥 HCC Risk Navigator MCP Server")
-    print(f"   REST API  → http://{host}:{port}")
-    print(f"   MCP/SSE   → http://{host}:{port}/mcp/sse")
-    print(f"   Health    → http://{host}:{port}/health")
-    print(f"   Docs      → http://{host}:{port}/docs\n")
-
-    uvicorn.run(
-        "src.server:app",
-        host=host,
-        port=port,
-        reload=True,
-        log_level="info",
-    )
+    uvicorn.run("src.server:app", host=host, port=port, reload=False, log_level="info")
