@@ -8,9 +8,11 @@ This is a research prototype for checking record accuracy, not for medical care 
 
 ## Try it
 
-You need Python 3.11 or newer. No API keys, accounts or internet connection are used.
+You need Python 3.11 or newer. No API keys or accounts are needed, and once it's installed the demo runs offline.
 
 ```bash
+git clone https://github.com/vjb/FIRE.git
+cd FIRE
 python -m venv .venv
 # Windows: .venv\Scripts\activate  |  macOS/Linux: source .venv/bin/activate
 pip install -e ".[dev]"
