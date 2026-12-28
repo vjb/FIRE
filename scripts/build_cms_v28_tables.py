@@ -375,20 +375,36 @@ def main() -> int:
         data = verify_tables_file(args.output)
         meta = data["metadata"]
         print(
-            f"Verified {meta['model']} ({meta['payment_year']} {meta['segment']}): "
+            f"Verified stored table {args.output.name} (offline check of committed JSON only): "
+            f"{meta['model']} ({meta['payment_year']} {meta['segment']}), "
             f"{meta['payment_hcc_count']} payment HCCs, "
             f"{meta['mapped_icd10_count']} CNA ICD-10 mappings, "
-            f"ZIP SHA-256={meta['cms_zip_sha256']}"
+            f"recorded ZIP SHA-256={meta['cms_zip_sha256']}"
         )
         return 0
 
     if args.input_zip is not None:
         outer_bytes = args.input_zip.read_bytes()
+        source_desc = str(args.input_zip)
     else:
         with urllib.request.urlopen(CMS_ZIP_URL, timeout=60) as resp:
             outer_bytes = resp.read()
+        source_desc = CMS_ZIP_URL
 
+    actual_outer_sha = _sha256(outer_bytes)
+    print(f"Downloaded {source_desc} ({len(outer_bytes)} bytes)")
+    print(
+        f"Outer ZIP SHA-256 : {actual_outer_sha} "
+        f"(expected {EXPECTED_OUTER_SHA256} — "
+        f"{'MATCH' if actual_outer_sha == EXPECTED_OUTER_SHA256 else 'MISMATCH'})"
+    )
     payload = build_tables_from_zip_bytes(outer_bytes)
+    actual_inner_sha = payload["metadata"]["inner_package_sha256"]
+    print(
+        f"Inner ZIP SHA-256 : {actual_inner_sha} "
+        f"(expected {EXPECTED_INNER_SHA256} — "
+        f"{'MATCH' if actual_inner_sha == EXPECTED_INNER_SHA256 else 'MISMATCH'})"
+    )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(
         json.dumps(payload, indent=2, sort_keys=False) + "\n",
@@ -399,7 +415,7 @@ def main() -> int:
     print(
         f"Wrote {args.output.name}: {meta['payment_hcc_count']} payment HCCs, "
         f"{meta['mapped_icd10_count']} CNA ICD-10 mappings "
-        f"(SHA-256 {meta['cms_zip_sha256']})"
+        f"(all {len(EXPECTED_INTERNAL_SHA256)} internal CSV SHA-256 digests matched)"
     )
     return 0
 
