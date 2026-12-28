@@ -20,17 +20,16 @@ Every factual claim in `README.md` maps below to its implementation, automated t
   - `V28_Diagnosis_Categories.csv`: `fc5b1ccb905e7a0aab19f56b6f0079a8627a8b0b3aef98c1bbc6413ce272d36a`
   - `V28_Interactions.csv`: `9187340bdd7352bff0c3fb19839f7141e722bd084c76487cf9a0e51576820147`
 
-Reproduce or verify offline:
+Two verification modes are provided in `scripts/build_cms_v28_tables.py`:
 
-```bash
-python scripts/build_cms_v28_tables.py --verify
-```
+- **Live download + SHA-256 verification (`python scripts/build_cms_v28_tables.py`)**: downloads `2026-midyear-final-model-software-python.zip` over HTTPS directly from `cms.gov`, verifies the outer ZIP SHA-256, inner V28 package SHA-256, and all five internal CSV SHA-256 digests against the pinned constants, and regenerates `src/data/cms_v28.json`.
+- **Offline stored-table check (`python scripts/build_cms_v28_tables.py --verify`)**: checks the committed `src/data/cms_v28.json` file only (schema, recorded metadata digests, 115 payment HCCs, 7,982 `CNA` mappings, and V28 hierarchy invariants) so CI runs without network access to `cms.gov`.
 
 ## 2. Claim-to-Code Traceability
 
 | Claim | Code evidence | Automated test | How to check |
 |---|---|---|---|
-| Loads 115 V28 payment HCCs, hierarchies, and 7,982 `CNA` ICD-10-CM mappings from official 2026 CMS tables | `scripts/build_cms_v28_tables.py:119-350`, `src/hcc_engine.py:37-208` | `tests/test_hcc_auditor.py:30-75` | `python scripts/build_cms_v28_tables.py --verify` |
+| Loads 115 V28 payment HCCs, hierarchies, and 7,982 `CNA` ICD-10-CM mappings from official 2026 CMS tables | `scripts/build_cms_v28_tables.py:119-350`, `src/hcc_engine.py:37-208` | `tests/test_hcc_auditor.py:30-75` | `python scripts/build_cms_v28_tables.py` (live) or `--verify` (stored JSON) |
 | Upgrading `E11.9` (HCC 38, `0.166`) to `E11.40` (HCC 37, `0.166`) trumps HCC 38 and yields `+0.000` marginal RAF delta | `src/hcc_engine.py:165-286` | `tests/test_hcc_auditor.py:79-90`, `146-155` | `pytest tests/test_hcc_auditor.py -k diabetes` |
 | Uncoded Stage 4 CKD `N18.4` (HCC 327, `0.514`) with active lab/treatment evidence yields `+0.514` delta (`+0.387` if upgrading from Stage 3a `N18.31` HCC 329 `0.127`) | `src/hcc_engine.py:236-286`, `src/fixtures.py:189-263` | `tests/test_hcc_auditor.py:92-116`, `157-165` | `pytest tests/test_hcc_auditor.py -k ckd` |
 | Deterministic Stage 2 gate refuses negated, historical-resolved, problem-list-only, non-V28 (`F32.9`), and unverified-quote candidates | `src/reviewer.py:582-835` | `tests/test_reviewer.py:82-157` | `pytest tests/test_reviewer.py -k Stage2` |
@@ -41,17 +40,31 @@ python scripts/build_cms_v28_tables.py --verify
 
 ## 3. Raw Saved Verification Outputs
 
-### Official CMS V28 Table Integrity Check (`python scripts/build_cms_v28_tables.py --verify`)
+### A. Live `cms.gov` Download & SHA-256 Hash Comparison (`python scripts/build_cms_v28_tables.py`)
 
-Date: `2026-12-28` | Base commit on `fixes`/`ci`: `30dda02`
+Command: `python scripts/build_cms_v28_tables.py`
+Date: `2026-12-28` | Code commit (`ci`): `8ee9457`
 
 ```text
-Verified CMS-HCC V28 (2026 CNA): 115 payment HCCs, 7982 CNA ICD-10 mappings, ZIP SHA-256=b47ed086d8a1cae0bf860526168ecffee07cb8d46766825a72fc21d57dbd47be
+Downloaded https://www.cms.gov/files/zip/2026-midyear-final-model-software-python.zip (332632 bytes)
+Outer ZIP SHA-256 : b47ed086d8a1cae0bf860526168ecffee07cb8d46766825a72fc21d57dbd47be (expected b47ed086d8a1cae0bf860526168ecffee07cb8d46766825a72fc21d57dbd47be — MATCH)
+Inner ZIP SHA-256 : e550cc734f960e01c4b67c6cd3e98e872424c6d847c9f909b1c8ad856851f9a3 (expected e550cc734f960e01c4b67c6cd3e98e872424c6d847c9f909b1c8ad856851f9a3 — MATCH)
+Wrote cms_v28.json: 115 payment HCCs, 7982 CNA ICD-10 mappings (all 5 internal CSV SHA-256 digests matched)
 ```
 
-### Offline Sample Fixture Audit (`python -m src.cli --sample-fixtures`)
+### B. Offline Stored-Table Check (`python scripts/build_cms_v28_tables.py --verify`)
 
-Date: `2026-12-28` | Base commit on `fixes`/`ci`: `30dda02` (synthetic `sample_fixture` data)
+Command: `python scripts/build_cms_v28_tables.py --verify` (checks committed `src/data/cms_v28.json` only)
+Date: `2026-12-28` | Code commit (`ci`): `8ee9457`
+
+```text
+Verified stored table cms_v28.json (offline check of committed JSON only): CMS-HCC V28 (2026 CNA), 115 payment HCCs, 7982 CNA ICD-10 mappings, recorded ZIP SHA-256=b47ed086d8a1cae0bf860526168ecffee07cb8d46766825a72fc21d57dbd47be
+```
+
+### C. Offline Sample Fixture Audit (`python -m src.cli --sample-fixtures`)
+
+Command: `python -m src.cli --sample-fixtures` (synthetic `sample_fixture` data)
+Date: `2026-12-28` | Code commit (`ci`): `8ee9457`
 
 ```text
 ==============================================================================

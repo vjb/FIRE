@@ -23,3 +23,9 @@
 - **What went wrong:** External agent prompts previously lived only in Markdown (`docs/prompts.md` at commit `34b9b22`), computed `RAF Delta = New Weight - current_raf` (subtracting unrelated baseline conditions), and instructed the compliance agent that it `"MUST APPROVE"` whenever an assessment, plan, or monitoring phrase existed.
 - **How it was found:** Comparing the prompt instructions against clinical negation, problem-list-only mentions, and multi-condition baseline RAF arithmetic.
 - **What changed:** Implemented an in-repo 3-stage reviewer in `src/reviewer.py:355-905` (commit `37b9de1`). Stage 2 deterministic checks control eligibility (requiring V28 membership, non-negated/non-resolved spans, and active M.E.A.T. evidence), while the Stage 3 `ReviewerModel` adapter is strictly veto-only (`tests/test_reviewer.py:82-221`).
+
+## 5. Unpinned `mcp>=1.0.0` combined with `except ImportError` silently dropped MCP tools on `mcp 2.x`
+
+- **What went wrong:** `pyproject.toml` and `requirements.txt` specified `mcp>=1.0.0` without an upper bound. When installed against `mcp 2.4.1` (which renamed `mcp.server.fastmcp.FastMCP` to `MCPServer`), `src/server.py` caught `ModuleNotFoundError` inside `except ImportError:` and continued booting without mounting `/mcp/sse` or defining `audit_v28_cohort`.
+- **How it was found:** Fresh virtual-environment test collection failed importing `audit_v28_cohort` from `src.server`.
+- **What changed:** Pinned `mcp>=1.12.0,<2.0.0` in `pyproject.toml` and `requirements.txt` (commit `55f8b9d`) so the v1 `FastMCP` SSE transport and `TransportSecuritySettings` remain reproducible.

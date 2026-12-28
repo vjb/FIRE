@@ -6,7 +6,7 @@ FIRE audits FHIR R4 patient charts against official CMS-HCC V28 risk-adjustment 
 
 ## Try it
 
-Run the offline CLI against three synthetic sample FHIR R4 patient fixtures (no API keys or network calls required; runs in under 1 second after install):
+Run the offline CLI against three synthetic sample FHIR R4 patient fixtures (no API keys or network calls required):
 
 ```bash
 python -m venv .venv
