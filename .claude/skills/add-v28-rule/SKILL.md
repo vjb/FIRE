@@ -29,7 +29,7 @@ Append a `ClinicalConceptRule` entry to `CONCEPT_RULES` in `src/reviewer.py`:
 ## 3. Respect Stage 2 & Stage 3 safety boundaries (`LESSONS.md` #2, #4)
 
 - **Deterministic eligibility only:** Stage 2 (`src/reviewer.py`) requires V28 membership, affirmative (non-negated, non-resolved/historical) note spans, and active M.E.A.T. evidence. Stage 3 (`ReviewerModel`) is strictly veto-only — an AI `APPROVE` must never override a failed Stage 2 check.
-- **Hierarchy-adjusted RAF delta:** always compute deltas via `compute_marginal_raf_delta(baseline_icds, candidate_icd)` (`src/hcc_engine.py`), which applies `V28_HCC_Hierarchies` before and after adding the code (never `new_weight - current_raf`).
+- **Hierarchy-adjusted RAF delta:** always compute deltas via `compute_marginal_raf_delta(existing_codes, candidate_code)` (`src/hcc_engine.py`), which applies `V28_HCC_Hierarchies` before and after adding the code (never `new_weight - current_raf`).
 - **No dollar forecasts or silent sample fallbacks:** report V28 `CNA` RAF weights only.
 
 ## 4. Prove with a failing-first offline test
