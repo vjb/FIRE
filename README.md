@@ -65,7 +65,7 @@ This runs 67 offline checks covering the Medicare tables, missing and refused di
 
 ## More
 
-[Proof for the claims here](docs/PROOF.md) · [Lessons learned](LESSONS.md) · [Guide for coding agents](AGENTS.md)
+[Proof for the claims here](docs/PROOF.md) · [Lessons learned](LESSONS.md) · [Guide for coding agents](AGENTS.md) · [Agent skill](.claude/skills/add-v28-rule/SKILL.md)
 
 ## Credits and licence
 
