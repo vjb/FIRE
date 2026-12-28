@@ -8,27 +8,24 @@ This is a research prototype for checking record accuracy, not for medical care 
 
 ## Try it
 
-You need Python 3.11 or newer. No API keys or accounts are needed, and once it's installed the demo runs offline.
+You need Python 3.11 or newer. There is nothing to install, and no API keys, accounts or internet connection are used.
 
-```bash
+```sh
 git clone https://github.com/vjb/FIRE.git
 cd FIRE
-python -m venv .venv
-# Windows: .venv\Scripts\activate  |  macOS/Linux: source .venv/bin/activate
-pip install -e ".[dev]"
 python -m src.cli --sample-fixtures
 ```
 
-It checks three made-up patient charts:
+It finishes in under a second and checks three made-up patient charts, printing each patient's Medicare risk score (`RAF`) and condition category (`HCC`):
 
 - **Tamara Williams:** Her note supports a more specific diabetes diagnosis, and Medicare's current rules give both the same score, so her risk score does not change.
 - **Maria Gonzalez:** Her lab results and treatment plan show severe kidney disease that is missing from her diagnosis list.
-- **Richard Chen:** Two suggested conditions are refused — heart failure was ruled out in the exam, and obesity sits on an old problem list with no active care.
+- **Richard Chen:** Two suggested conditions are refused — heart failure was ruled out in the exam, and obesity sits on an old problem list with no active care (logged as `without_active_meat`, short for Monitor, Evaluate, Assess, Treat).
 
 ## How it works
 
 ```mermaid
-flowchart LR
+flowchart TD
     chart["Patient chart"] --> notes["Read notes, labs and medicines"]
     notes --> rules{"Backed by active care?"}
     rules -->|"No: ruled out, old, or not in Medicare's table"| refused["Refused"]
@@ -47,7 +44,10 @@ The chart reader, the evidence rules, the local server and Medicare's 2026 risk 
 
 ## Tests
 
-```bash
+```sh
+python -m venv .venv
+# Windows: .venv\Scripts\python -m pip install -e ".[dev]"
+# macOS/Linux: .venv/bin/pip install -e ".[dev]"
 pytest -m "not live"
 ```
 
