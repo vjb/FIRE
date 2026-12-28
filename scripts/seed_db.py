@@ -1,22 +1,15 @@
 """
-scripts/seed_db.py — HCC Risk Navigator Synthetic Data Seeder
-==============================================================
-Populates the Offline Cache SQLite database with Tamara Williams:
-  - Age 68, Medicare Advantage plan
-  - Coded: E11.9 (Type 2 Diabetes, HCC 19, RAF 0.104)      ← the CODED problem
-  - Note:  "burning sensation in both feet ... Gabapentin"  ← the HCC GAP evidence
-  - NOT coded: E11.40 (Diabetic Neuropathy, HCC 18, RAF 0.302)
+Seed synthetic sample FHIR R4 patient fixtures into the local SQLite database.
 
-The "trick" the engine must find:
-  The clinical note clearly documents diabetic peripheral neuropathy,
-  but the doctor only coded the base E11.9. The HCC engine should catch
-  this gap and recommend upgrading to E11.40 (+0.198 RAF delta).
+All seeded records are synthetic sample fixtures (`sample_fixture`), scored with
+official CMS-HCC V28 (2026 Midyear/Final, CNA) mappings and weights.
 
 Run:
     python scripts/seed_db.py
 """
 from __future__ import annotations
 
+import base64
 import json
 import sys
 import uuid
@@ -25,22 +18,17 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from faker import Faker
 from fhir.resources.condition import Condition as FhirCondition
 from fhir.resources.documentreference import DocumentReference
 from sqlalchemy.orm import Session
 
 from src.database import SessionLocal, init_db
-from src.hcc_engine import HCC_MAP
+from src.fixtures import get_sample_fhir_bundles
+from src.hcc_engine import apply_v28_hierarchies, compute_raf_from_hccs, lookup_icd10_hccs
 from src.models import ClinicalNote, Condition, Patient
 
-fake = Faker()
-Faker.seed(42)
+TAMARA_FHIR_ID = "tamara-williams-001"
 
-
-# ─────────────────────────────────────────────────────────────────────────────
-# FHIR R4 Builder Helpers
-# ─────────────────────────────────────────────────────────────────────────────
 
 def build_fhir_condition(
     fhir_id: str,
@@ -49,7 +37,7 @@ def build_fhir_condition(
     description: str,
     onset_date: date,
 ) -> dict:
-    """Build a FHIR R4 Condition resource (v8 compatible)."""
+    """Build and validate a FHIR R4 Condition resource."""
     raw = {
         "resourceType": "Condition",
         "id": fhir_id,
@@ -96,9 +84,8 @@ def build_fhir_document_reference(
     content_text: str,
     authored_date: date,
 ) -> dict:
-    """Build a FHIR R4 DocumentReference (v8 compatible)."""
-    import base64
-    encoded = base64.b64encode(content_text.encode()).decode()
+    """Build and validate a FHIR R4 DocumentReference resource."""
+    encoded = base64.b64encode(content_text.encode("utf-8")).decode("ascii")
     raw = {
         "resourceType": "DocumentReference",
         "id": fhir_id,
@@ -125,154 +112,100 @@ def build_fhir_document_reference(
     return json.loads(parsed.model_dump_json(exclude_none=True))
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Core Seeder
-# ─────────────────────────────────────────────────────────────────────────────
-
-TAMARA_FHIR_ID = "tamara-williams-001"
-
 def seed(session: Session) -> Patient:
     """
-    Seed Tamara Williams into the Offline Cache.
-    Idempotent: skips if Tamara already exists.
+    Seed the synthetic sample patient fixtures into the SQLite store.
+    Idempotent: skips any patient whose fhir_id already exists.
+    Returns the Tamara Williams Patient ORM instance.
     """
-    existing = session.query(Patient).filter_by(fhir_id=TAMARA_FHIR_ID).first()
-    if existing:
-        return existing
+    bundles = get_sample_fhir_bundles()
+    tamara_record: Patient | None = None
 
-    # ── Patient: age 68, Medicare Advantage ─────────────────────────────────
-    tamara = Patient(
-        fhir_id=TAMARA_FHIR_ID,
-        name="Tamara Williams",
-        dob="1956-03-12",
-        gender="female",
-        insurance_plan="Medicare Advantage (CMS CY2024)",
-    )
-    session.add(tamara)
-    session.flush()  # Assigns tamara.id
+    for fhir_id, bundle in bundles.items():
+        existing = session.query(Patient).filter_by(fhir_id=fhir_id).first()
+        if existing is not None:
+            if fhir_id == TAMARA_FHIR_ID:
+                tamara_record = existing
+            continue
 
-    # ── Condition: E11.9 — coded, low-RAF ───────────────────────────────────
-    # This is what the doctor DID code. HCC 19, RAF 0.104.
-    # The system shows this as the current clinical picture.
-    e11_9_entry = HCC_MAP["E11.9"]
-    e11_9_fhir = build_fhir_condition(
-        fhir_id=str(uuid.uuid4()),
-        patient_fhir_id=TAMARA_FHIR_ID,
-        icd10_code="E11.9",
-        description="Type 2 diabetes mellitus without complications",
-        onset_date=date.today() - timedelta(days=5 * 365),
-    )
-    session.add(Condition(
-        patient_id=tamara.id,
-        fhir_id=e11_9_fhir["id"],
-        icd10_code="E11.9",
-        description="Type 2 diabetes mellitus without complications",
-        hcc_code=e11_9_entry["hcc"],
-        raf_weight=e11_9_entry["raf"],
-        clinical_status="active",
-        onset_date=(date.today() - timedelta(days=5 * 365)).isoformat(),
-        fhir_json=json.dumps(e11_9_fhir),
-    ))
+        p_res = bundle["patient"]
+        name_text = p_res["name"][0]["text"]
+        plan = "Medicare Advantage (Sample Fixture)"
+        for ext in p_res.get("extension", []):
+            if ext.get("valueString"):
+                plan = ext["valueString"]
 
-    # ── Second condition: I10 (Hypertension) — non-HCC filler ───────────────
-    i10_entry = HCC_MAP["I10"]
-    i10_fhir = build_fhir_condition(
-        fhir_id=str(uuid.uuid4()),
-        patient_fhir_id=TAMARA_FHIR_ID,
-        icd10_code="I10",
-        description="Essential (primary) hypertension",
-        onset_date=date.today() - timedelta(days=8 * 365),
-    )
-    session.add(Condition(
-        patient_id=tamara.id,
-        fhir_id=i10_fhir["id"],
-        icd10_code="I10",
-        description="Essential (primary) hypertension",
-        hcc_code=i10_entry["hcc"],       # 0 — non-HCC
-        raf_weight=i10_entry["raf"],     # 0.0
-        clinical_status="active",
-        onset_date=(date.today() - timedelta(days=8 * 365)).isoformat(),
-        fhir_json=json.dumps(i10_fhir),
-    ))
+        patient = Patient(
+            fhir_id=fhir_id,
+            name=name_text,
+            dob=p_res["birthDate"],
+            gender=p_res["gender"],
+            insurance_plan=plan,
+        )
+        session.add(patient)
+        session.flush()
 
-    # ── Clinical Note: THE KEY HCC GAP EVIDENCE ──────────────────────────────
-    # This note documents diabetic peripheral neuropathy symptoms explicitly
-    # but the doctor only coded E11.9, missing E11.40.
-    visit_date = date.today() - timedelta(days=14)
-    note_content = (
-        f"OFFICE VISIT NOTE — {visit_date.strftime('%B %d, %Y')}\n"
-        f"Provider: Dr. Emily Nakamura, MD — Internal Medicine\n"
-        f"Patient: Tamara Williams | DOB: 1956-03-12 | Medicare ID: 1EG4-TE5-MK72\n"
-        f"\n"
-        f"REASON FOR VISIT: Routine diabetes management follow-up.\n"
-        f"\n"
-        f"SUBJECTIVE:\n"
-        f"Patient is a 68-year-old female with a known history of Type 2 diabetes mellitus "
-        f"and hypertension, presenting for scheduled follow-up. Patient reports worsening "
-        f"numbness and a burning sensation in both feet over the last 3 months. She "
-        f"describes the pain as a persistent 'pins and needles' feeling, worse at night, "
-        f"rating it 5-6/10. She denies any foot ulcers or skin changes. Patient is "
-        f"adherent to Metformin 1000mg BID and Lisinopril 10mg daily.\n"
-        f"\n"
-        f"OBJECTIVE:\n"
-        f"Vitals: BP 138/86 mmHg, HR 72 bpm, Weight 165 lbs, BMI 27.4\n"
-        f"Fasting glucose: 186 mg/dL. HbA1c: 8.2%.\n"
-        f"Neurological: Reduced vibration sense in bilateral lower extremities. "
-        f"Monofilament test: absent sensation at plantar surface of both feet. "
-        f"Bilateral lower extremity reflexes diminished.\n"
-        f"\n"
-        f"ASSESSMENT AND PLAN:\n"
-        f"1. Type 2 Diabetes Mellitus — poorly controlled (HbA1c 8.2%).\n"
-        f"   - Continue Metformin 1000mg BID. Consider adding GLP-1 agonist.\n"
-        f"2. Peripheral neuropathy symptoms — bilateral feet, clinically consistent\n"
-        f"   with diabetic peripheral neuropathy given diabetes history and\n"
-        f"   neurological exam findings.\n"
-        f"   - Initiate Gabapentin 300mg TID for neuropathic pain management.\n"
-        f"   - Refer to podiatry for foot care education.\n"
-        f"3. Hypertension — continue current regimen, BP slightly elevated today.\n"
-        f"\n"
-        f"Patient educated on diabetic foot care. Follow-up in 6 weeks.\n"
-        f"\n"
-        f"Dr. Emily Nakamura, MD\n"
-        f"Board Certified — Internal Medicine"
-    )
+        onset = date.today() - timedelta(days=3 * 365)
+        for cond in bundle["conditions"]:
+            coding = cond["code"]["coding"][0]
+            icd10 = coding["code"]
+            desc = coding.get("display") or cond["code"].get("text") or icd10
+            mapped_hccs = lookup_icd10_hccs(icd10)
+            hcc_num = mapped_hccs[0] if mapped_hccs else 0
+            raf_w = compute_raf_from_hccs(apply_v28_hierarchies(mapped_hccs)) if mapped_hccs else 0.0
 
-    note_fhir = build_fhir_document_reference(
-        fhir_id=str(uuid.uuid4()),
-        patient_fhir_id=TAMARA_FHIR_ID,
-        note_type="Office Visit Note",
-        content_text=note_content,
-        authored_date=visit_date,
-    )
-    session.add(ClinicalNote(
-        patient_id=tamara.id,
-        fhir_id=note_fhir["id"],
-        note_type="Office Visit Note",
-        content=note_content,
-        authored_date=visit_date.isoformat(),
-        author="Dr. Emily Nakamura, MD",
-        fhir_json=json.dumps(note_fhir),
-    ))
+            validated_cond = build_fhir_condition(
+                fhir_id=str(uuid.uuid4()),
+                patient_fhir_id=fhir_id,
+                icd10_code=icd10,
+                description=desc,
+                onset_date=onset,
+            )
+            session.add(Condition(
+                patient_id=patient.id,
+                fhir_id=validated_cond["id"],
+                icd10_code=icd10,
+                description=desc,
+                hcc_code=hcc_num,
+                raf_weight=raf_w,
+                clinical_status="active",
+                onset_date=onset.isoformat(),
+                fhir_json=json.dumps(validated_cond),
+            ))
+
+        visit_date = date.today() - timedelta(days=14)
+        for doc in bundle["clinical_notes"]:
+            note_type = doc.get("type", {}).get("text", "Office Visit Note")
+            author = (doc.get("author") or [{}])[0].get("display", "Attending Physician")
+            content_text = doc["content"][0]["attachment"]["data"]
+            validated_doc = build_fhir_document_reference(
+                fhir_id=str(uuid.uuid4()),
+                patient_fhir_id=fhir_id,
+                note_type=note_type,
+                content_text=content_text,
+                authored_date=visit_date,
+            )
+            session.add(ClinicalNote(
+                patient_id=patient.id,
+                fhir_id=validated_doc["id"],
+                note_type=note_type,
+                content=content_text,
+                authored_date=visit_date.isoformat(),
+                author=author,
+                fhir_json=json.dumps(validated_doc),
+            ))
+
+        if fhir_id == TAMARA_FHIR_ID:
+            tamara_record = patient
 
     session.commit()
-    return tamara
+    assert tamara_record is not None
+    return tamara_record
 
-
-# ─────────────────────────────────────────────────────────────────────────────
-# CLI Entry Point
-# ─────────────────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    print("🌱 Initializing HCC Risk Navigator database schema...")
     init_db()
-
-    print("🩺 Seeding Tamara Williams (Medicare Advantage, HCC gap patient)...")
     with SessionLocal() as session:
-        patient = seed(session)
-        patient_name = patient.name
-        patient_fhir_id = patient.fhir_id
-
-    print(f"✅ Done! Patient '{patient_name}' (FHIR ID: {patient_fhir_id}) seeded.")
-    print("   - Coded: E11.9 (HCC 19, RAF 0.104)")
-    print("   - Note: 'burning sensation... Gabapentin' → gap: E11.40 (HCC 18, RAF 0.302)")
-    print("   Database: data/local_ehr_cache.sqlite")
+        tamara = seed(session)
+        total = session.query(Patient).count()
+    print(f"Seeded {total} synthetic sample_fixture patient(s) (primary ID: {tamara.fhir_id}).")

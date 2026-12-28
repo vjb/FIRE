@@ -1,136 +1,105 @@
 """
-TDD Phase 1 — Data Layer Tests (written BEFORE seed implementation).
-
-Asserts:
-  1. Patient "Tamara" exists with Medicare Advantage plan.
-  2. Condition E11.9 is seeded with correct HCC and RAF weight.
-  3. Condition FHIR JSON is valid FHIR R4.
-  4. Clinical note contains "burning" keyword (the HCC gap evidence).
-  5. Clinical note FHIR JSON is valid DocumentReference R4.
-  6. The seeded state has HCC gaps: at least one HCC relevant note
-     that doesn't have a corresponding coded condition.
+Data layer tests for synthetic sample_fixture seeding under official CMS-HCC V28.
 """
 from __future__ import annotations
 
 import json
+from datetime import date
 
-import pytest
+from fhir.resources.condition import Condition as FhirCondition
+from fhir.resources.documentreference import DocumentReference
 
+from scripts.seed_db import seed
 from src.models import ClinicalNote, Condition, Patient
 
 
 def _seed_test_db(session):
-    from scripts.seed_db import seed
     seed(session)
     session.flush()
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Patient Tests
-# ─────────────────────────────────────────────────────────────────────────────
-
 class TestPatientSeed:
-    def test_tamara_patient_exists(self, db_session):
+    def test_three_sample_fixture_patients_seeded(self, db_session):
         _seed_test_db(db_session)
-        p = db_session.query(Patient).filter(Patient.name.contains("Tamara")).first()
+        ids = {p.fhir_id for p in db_session.query(Patient).all()}
+        assert ids == {
+            "tamara-williams-001",
+            "maria-gonzalez-002",
+            "richard-chen-003",
+        }
+
+    def test_tamara_is_medicare_advantage_sample_fixture(self, db_session):
+        _seed_test_db(db_session)
+        p = db_session.query(Patient).filter_by(fhir_id="tamara-williams-001").first()
         assert p is not None
+        assert "Medicare Advantage" in p.insurance_plan
+        assert "Sample Fixture" in p.insurance_plan
 
-    def test_patient_is_medicare_advantage(self, db_session):
+    def test_tamara_is_aged_65_plus_cna_segment(self, db_session):
         _seed_test_db(db_session)
-        p = db_session.query(Patient).filter(Patient.name.contains("Tamara")).first()
-        assert p.insurance_plan is not None
-        assert "Medicare" in p.insurance_plan
-
-    def test_patient_age_is_68(self, db_session):
-        _seed_test_db(db_session)
-        from datetime import date
-        p = db_session.query(Patient).filter(Patient.name.contains("Tamara")).first()
+        p = db_session.query(Patient).filter_by(fhir_id="tamara-williams-001").first()
         dob = date.fromisoformat(p.dob)
-        age = (date.today() - dob).days // 365
-        assert 65 <= age <= 72, f"Expected Tamara to be ~68 years old, got {age}"
+        age = (date(2026, 7, 1) - dob).days // 365
+        assert age >= 65
 
+    def test_seed_is_idempotent(self, db_session):
+        _seed_test_db(db_session)
+        _seed_test_db(db_session)
+        assert db_session.query(Patient).count() == 3
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Condition Tests
-# ─────────────────────────────────────────────────────────────────────────────
 
 class TestConditionSeed:
-    def test_e11_9_condition_exists(self, db_session):
-        """E11.9 (Type 2 Diabetes) must be on Tamara's coded problem list."""
+    def test_tamara_e11_9_maps_to_official_v28_hcc_38_at_0_166(self, db_session):
         _seed_test_db(db_session)
-        cond = db_session.query(Condition).filter_by(icd10_code="E11.9").first()
-        assert cond is not None, "E11.9 not found in seeded conditions"
+        tamara = db_session.query(Patient).filter_by(fhir_id="tamara-williams-001").first()
+        cond = (
+            db_session.query(Condition)
+            .filter_by(patient_id=tamara.id, icd10_code="E11.9")
+            .first()
+        )
+        assert cond is not None
+        assert cond.hcc_code == 38
+        assert abs(cond.raf_weight - 0.166) < 1e-6
 
-    def test_e11_9_has_correct_hcc_code(self, db_session):
-        """E11.9 should map to HCC 19."""
+    def test_e11_40_is_not_on_tamara_coded_problem_list(self, db_session):
         _seed_test_db(db_session)
-        cond = db_session.query(Condition).filter_by(icd10_code="E11.9").first()
-        assert cond.hcc_code == 19, f"Expected HCC 19, got {cond.hcc_code}"
+        tamara = db_session.query(Patient).filter_by(fhir_id="tamara-williams-001").first()
+        gap = (
+            db_session.query(Condition)
+            .filter_by(patient_id=tamara.id, icd10_code="E11.40")
+            .first()
+        )
+        assert gap is None
 
-    def test_e11_9_has_correct_raf_weight(self, db_session):
-        """E11.9 RAF weight must be 0.104 (CMS V28)."""
-        _seed_test_db(db_session)
-        cond = db_session.query(Condition).filter_by(icd10_code="E11.9").first()
-        assert abs(cond.raf_weight - 0.104) < 0.001, f"Expected RAF 0.104, got {cond.raf_weight}"
-
-    def test_e11_40_is_NOT_coded(self, db_session):
-        """
-        E11.40 (Diabetic Neuropathy) must NOT be on the problem list —
-        this is the HCC gap the engine needs to find.
-        """
-        _seed_test_db(db_session)
-        gap = db_session.query(Condition).filter_by(icd10_code="E11.40").first()
-        assert gap is None, "E11.40 should NOT be coded — it is the HCC gap to detect"
-
-    def test_condition_fhir_json_is_valid_r4(self, db_session):
-        """Each Condition must have parseable FHIR R4 JSON."""
+    def test_all_seeded_conditions_are_valid_fhir_r4(self, db_session):
         _seed_test_db(db_session)
         conditions = db_session.query(Condition).all()
-        assert conditions, "No conditions seeded"
+        assert len(conditions) >= 5
         for cond in conditions:
             data = json.loads(cond.fhir_json)
             assert data.get("resourceType") == "Condition"
-            from fhir.resources.condition import Condition as FhirCondition
             parsed = FhirCondition.model_validate(data)
             assert parsed.subject is not None
             assert parsed.code is not None
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# ClinicalNote (HCC Gap Evidence) Tests
-# ─────────────────────────────────────────────────────────────────────────────
-
 class TestClinicalNoteSeed:
-    def test_clinical_note_exists(self, db_session):
+    def test_tamara_note_contains_neuropathy_and_gabapentin_evidence(self, db_session):
         _seed_test_db(db_session)
-        notes = db_session.query(ClinicalNote).all()
-        assert notes, "No clinical notes seeded"
+        tamara = db_session.query(Patient).filter_by(fhir_id="tamara-williams-001").first()
+        notes = db_session.query(ClinicalNote).filter_by(patient_id=tamara.id).all()
+        assert len(notes) == 1
+        lower = notes[0].content.lower()
+        assert "diabetic peripheral neuropathy" in lower
+        assert "gabapentin" in lower
+        assert "monofilament" in lower
 
-    def test_note_contains_burning_feet_evidence(self, db_session):
-        """The note must contain 'burning' — the key HCC gap trigger phrase."""
+    def test_all_seeded_notes_are_valid_fhir_r4_document_references(self, db_session):
         _seed_test_db(db_session)
         notes = db_session.query(ClinicalNote).all()
-        found = any("burning" in n.content.lower() for n in notes)
-        assert found, "No note contains 'burning' — the diabetic neuropathy evidence is missing"
-
-    def test_note_contains_gabapentin(self, db_session):
-        """Gabapentin prescription strengthens the neuropathy evidence."""
-        _seed_test_db(db_session)
-        notes = db_session.query(ClinicalNote).all()
-        found = any("gabapentin" in n.content.lower() for n in notes)
-        assert found, "Gabapentin not mentioned in notes — weakens the neuropathy case"
-
-    def test_note_contains_numbness(self, db_session):
-        """'Numbness' is co-evidence for peripheral neuropathy."""
-        _seed_test_db(db_session)
-        notes = db_session.query(ClinicalNote).all()
-        found = any("numbness" in n.content.lower() for n in notes)
-        assert found, "No mention of numbness in clinical notes"
-
-    def test_clinical_note_fhir_json_is_valid_r4(self, db_session):
-        """Each note must be a parseable FHIR R4 DocumentReference."""
-        _seed_test_db(db_session)
-        notes = db_session.query(ClinicalNote).all()
+        assert len(notes) == 3
         for note in notes:
             data = json.loads(note.fhir_json)
             assert data.get("resourceType") == "DocumentReference"
+            parsed = DocumentReference.model_validate(data)
+            assert parsed.content
