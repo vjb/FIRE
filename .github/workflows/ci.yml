@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Verify CMS V28 Tables & Offline Test Suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install package and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Verify official CMS-HCC V28 table integrity
+        run: python scripts/build_cms_v28_tables.py --verify
+
+      - name: Smoke-test offline CLI on synthetic sample fixtures
+        run: python -m src.cli --sample-fixtures
+
+      - name: Run offline pytest suite
+        run: pytest -m "not live" -v
